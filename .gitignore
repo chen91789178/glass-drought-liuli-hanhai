@@ -1,0 +1,4 @@
+transcripts.tar.gz
+wallet.json
+*.keypair.json
+.makefun/credentials
