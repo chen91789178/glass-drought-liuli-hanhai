@@ -1,741 +1,686 @@
-// main.js — game loop, Cart/OnFoot controls, Atlas HUD, Storyboard cameras.
-// 《琉璃旱海》Glass Drought — drive the sail-cart, carry rain seeds, wake the urns.
-// Cart drives the glowing riverbed; OnFoot walks into the crystal clusters.
-// Task order is fixed: 青瓮 → 赤峽 → 琥珀瓮 → 紫晶埠 → 月白瓮.
-import { OASES, GEODES, GATE, START, groundHeight } from './world.js';
+// 《琉璃旱海》Glass Drought — game logic, camera, HUD and storyboard shots.
+// Drive the sail-cart along the glowing riverbed, collect a rain seed from
+// each crystal cluster and deliver it to the matching urn land. Five urns
+// awakened joins the river network and ends the crossing.
+
 import {
-  Renderer, MeshBuilder, buildTerrain, buildRiver, buildLandmarks,
-  buildBasins, buildGate, perspective, lookAt, multiply,
-} from './render.js';
-import { chimePickup, chimeDeliver, chimeGate, startWind } from './audio.js';
+  URNS, CLUSTERS, GATE, START, ROUTE,
+  URN_ROUTE_T, CLUSTER_ROUTE_T,
+  heightAt, nearestRoute, clamp, lerp, smoothstep,
+} from './world.js';
+import { Renderer } from './render.js';
+import { GameAudio } from './audio.js';
 
-const params = new URLSearchParams(location.search);
-const SHOT = params.get('shot'); // Storyboard mode: ?shot=1..4, fixed camera + state
+const canvas = document.getElementById('gl');
+const hud = document.getElementById('hud');
+const hudCtx = hud.getContext('2d');
+const renderer = new Renderer(canvas);
+const audio = new GameAudio();
 
-const glCanvas = document.getElementById('gl');
-const hudCanvas = document.getElementById('hud');
-const hud = hudCanvas.getContext('2d');
-let renderer = null;
-try {
-  renderer = new Renderer(glCanvas);
-} catch {
-  // No WebGL2: say so on the HUD instead of a silent blank page.
-  hudCanvas.width = innerWidth; hudCanvas.height = innerHeight;
-  hud.fillStyle = '#1b2430'; hud.fillRect(0, 0, innerWidth, innerHeight);
-  hud.fillStyle = '#f7f4ee'; hud.textAlign = 'center';
-  hud.font = '600 22px "Noto Sans TC", "PingFang TC", sans-serif';
-  hud.fillText('《琉璃旱海》需要 WebGL2，請用桌面 Chrome 開啟', innerWidth / 2, innerHeight / 2);
-}
+const params = new URLSearchParams(window.location.search);
+const SHOT = params.get('shot');
 
-// ---- state -----------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// State. urnFill animates 0..1 per urn; 青瓮 begins a third glazed so the
+// first frame already shows what delivery does.
+// ---------------------------------------------------------------------------
 const state = {
-  mode: 'cart', // 'cart' | 'foot'
-  cart: { x: START.x, z: START.z, heading: START.heading, speed: 0 },
-  foot: { x: START.x + 6, z: START.z + 4, heading: START.heading },
-  taskIndex: 0,          // which basin is next
-  carrying: false,       // holding its rain seed
-  awakened: [false, false, false, false, false],
-  wakeProgress: [null, null, null, null, null],
-  waking: -1, wakeTimer: 0,
+  time: 0,
+  cart: { x: START.x, z: START.z, y: 0, heading: START.heading, speed: 0, pitch: 0, roll: 0 },
+  camera: { eye: [0, 40, 0], target: [0, 0, 0], fov: 1.02 },
+  urnIndex: 0,
+  phase: 'collect', // collect -> deliver -> collect ... -> settle
+  carrying: false,
+  collected: [false, false, false, false, false],
+  urnFill: [0.3, 0, 0, 0, 0],
+  urnTarget: [0.3, 0, 0, 0, 0],
+  glowT: 0,
+  glowTarget: CLUSTER_ROUTE_T[0],
   gateSink: 0,
-  startedAt: performance.now(),
-  finished: false,
+  gateOpening: false,
+  started: false,
+  settled: false,
+  settleAt: 0,
   message: '',
   messageUntil: 0,
+  camYaw: START.heading + Math.PI,
+  camDist: 34,
+  camHeight: 15,
+  shotMode: Boolean(SHOT),
+  titlePlate: true,
 };
+
 const keys = new Set();
-let camYaw = 0, camPitch = 0.32, dragging = false, lastMouse = null;
-
-addEventListener('keydown', (e) => {
-  startWind();
-  keys.add(e.key.toLowerCase());
-  // Key auto-repeat must not re-trigger toggles: holding F used to flip
-  // cart/foot mode many times a second.
-  if (!e.repeat) {
-    if (e.key.toLowerCase() === 'f') toggleFoot();
-    if (e.key.toLowerCase() === 'e') interact();
-    if (e.key.toLowerCase() === 'r' && state.finished) restart();
-  }
-  if (['arrowup', 'arrowdown', ' '].includes(e.key.toLowerCase())) e.preventDefault();
+window.addEventListener('keydown', (event) => {
+  keys.add(event.code);
+  audio.arm();
+  state.started = true;
+  if (event.code === 'KeyE') interact();
+  if (event.code === 'KeyR') resetRun();
+  if (['ArrowUp', 'ArrowDown', 'Space'].includes(event.code)) event.preventDefault();
 });
-addEventListener('keyup', (e) => keys.delete(e.key.toLowerCase()));
-addEventListener('blur', () => { keys.clear(); dragging = false; });
-hudCanvas.addEventListener('pointerdown', (e) => { startWind(); dragging = true; lastMouse = [e.clientX, e.clientY]; });
-addEventListener('pointerup', () => { dragging = false; });
-addEventListener('pointercancel', () => { dragging = false; });
-addEventListener('pointermove', (e) => {
-  if (!dragging || !lastMouse) return;
-  camYaw -= (e.clientX - lastMouse[0]) * 0.005;
-  camPitch = Math.min(1.1, Math.max(0.05, camPitch + (e.clientY - lastMouse[1]) * 0.004));
-  lastMouse = [e.clientX, e.clientY];
+window.addEventListener('keyup', (event) => keys.delete(event.code));
+window.addEventListener('pointerdown', () => {
+  audio.arm();
+  state.started = true;
 });
 
-function playerPos() { return state.mode === 'cart' ? state.cart : state.foot; }
-
-// R on the settlement screen: full reset to a fresh run.
-function restart() {
-  state.mode = 'cart';
-  state.cart = { x: START.x, z: START.z, heading: START.heading, speed: 0 };
-  state.foot = { x: START.x + 6, z: START.z + 4, heading: START.heading };
-  state.taskIndex = 0;
+function resetRun() {
+  state.cart.x = START.x;
+  state.cart.z = START.z;
+  state.cart.heading = START.heading;
+  state.cart.speed = 0;
+  state.urnIndex = 0;
+  state.phase = 'collect';
   state.carrying = false;
-  state.awakened = [false, false, false, false, false];
-  state.wakeProgress = [null, null, null, null, null];
-  state.waking = -1; state.wakeTimer = 0;
+  state.collected = [false, false, false, false, false];
+  state.urnFill = [0.3, 0, 0, 0, 0];
+  state.urnTarget = [0.3, 0, 0, 0, 0];
+  state.glowT = 0;
+  state.glowTarget = CLUSTER_ROUTE_T[0];
   state.gateSink = 0;
-  state.startedAt = performance.now();
-  state.finished = false;
-  refreshBasins();
-  refreshGate();
-  say('順發光河床走 · 先去青色晶簇取雨種', 6);
+  state.gateOpening = false;
+  state.settled = false;
+  state.titlePlate = true;
+  showMessage('重新啟程 · 駕帆馱車，送雨種，喚醒五瓮');
 }
-function say(text, seconds = 3.5) {
+
+function showMessage(text, seconds = 4) {
   state.message = text;
-  state.messageUntil = performance.now() + seconds * 1000;
+  state.messageUntil = state.time + seconds;
 }
 
-function toggleFoot() {
-  if (state.finished || SHOT) return;
-  if (state.mode === 'cart') {
-    if (Math.abs(state.cart.speed) > 2) { say('先停車，再下車（F）'); return; }
-    state.mode = 'foot';
-    state.foot.x = state.cart.x + Math.cos(state.cart.heading + Math.PI / 2) * 5;
-    state.foot.z = state.cart.z + Math.sin(state.cart.heading + Math.PI / 2) * 5;
-    state.foot.heading = state.cart.heading;
-    say('下車步行 · 走近晶簇按 E 取雨種 · F 回車上');
-  } else {
-    if (Math.hypot(state.foot.x - state.cart.x, state.foot.z - state.cart.z) > 16) {
-      say('帆馱車不在附近，走回去再按 F');
-      return;
-    }
-    state.mode = 'cart';
-    say('上車 · 沿發光河床走');
-  }
+function distanceTo(x, z) {
+  return Math.hypot(state.cart.x - x, state.cart.z - z);
 }
 
-// E: pick a seed at the current geode, or deliver it at the basin heart.
+// One button does both jobs: E collects at the cluster, E delivers at the urn.
 function interact() {
-  if (state.finished || state.waking >= 0 || SHOT) return;
-  const i = state.taskIndex;
-  if (i >= OASES.length) return;
-  const p = playerPos();
-  if (!state.carrying) {
-    const g = GEODES[i];
-    if (Math.hypot(p.x - g.x, p.z - g.z) < 30) {
-      // Seeds are picked on foot, as the task plate and README say;
-      // driving through the cluster used to bypass getting out.
-      if (state.mode !== 'foot') { say('停車按 F 下車，走近晶簇再按 E 取雨種'); return; }
+  if (state.settled) return;
+  if (state.phase === 'collect') {
+    const c = CLUSTERS[state.urnIndex];
+    if (distanceTo(c.x, c.z) < 46) {
+      state.collected[state.urnIndex] = true;
       state.carrying = true;
-      chimePickup();
-      say(`取到${OASES[i].name}的雨種 · 送到${OASES[i].name}瓮心按 E`);
-    } else {
-      say(`先去${OASES[i].name}的晶簇取雨種（看小地圖）`);
+      state.phase = 'deliver';
+      state.glowTarget = URN_ROUTE_T[state.urnIndex];
+      audio.collect();
+      showMessage('雨種已上車 · 送往' + URNS[state.urnIndex].name);
     }
-  } else {
-    const o = OASES[i];
-    if (Math.hypot(p.x - o.x, p.z - o.z) < 34) {
-      state.carrying = false;
-      state.waking = i;
-      state.wakeTimer = 0;
-      chimeDeliver();
-      say(`${o.name}正在返色……`, 4.5);
-    } else {
-      say(`把雨種送進${o.name}瓮心（看小地圖）`);
+  } else if (state.phase === 'deliver') {
+    const u = URNS[state.urnIndex];
+    if (distanceTo(u.x, u.z) < u.radius * 0.72) {
+      deliver();
     }
   }
 }
 
-// ---- simulation ------------------------------------------------------------
-let meshRefreshTimer = 0;
-function step(dt) {
-  // Basin/gate geometry rebuilds are throttled: rebuilding every frame
-  // during the 4 s wake was pure waste on low-end GPUs.
-  meshRefreshTimer += dt;
-  const refreshDue = meshRefreshTimer >= 0.15;
-  if (refreshDue) meshRefreshTimer = 0;
-  if (state.waking >= 0) {
-    state.wakeTimer += dt;
-    const i = state.waking;
-    const from = OASES[i].startGlaze;
-    state.wakeProgress[i] = Math.min(1, from + (1 - from) * (state.wakeTimer / 4));
-    if (refreshDue) refreshBasins();
-    if (state.wakeTimer >= 4) {
-      state.awakened[i] = true;
-      state.waking = -1;
-      state.taskIndex++;
-      if (i === 0) { chimeGate(); say('青瓮已醒 · 玻璃峽口正在沉下，前路開了', 5); }
-      else if (state.taskIndex >= OASES.length) { state.finished = true; }
-      else say(`${OASES[i].name}已醒 · 下一站：${OASES[state.taskIndex].name}（先取雨種）`, 5);
-      refreshBasins();
+function deliver() {
+  const i = state.urnIndex;
+  state.urnTarget[i] = 1;
+  state.carrying = false;
+  audio.deliver(i);
+  if (i === 0 && !state.gateOpening) {
+    state.gateOpening = true;
+    audio.gateOpen();
+    showMessage('青瓮復色 · 玻璃門正在沉入旱海', 5);
+  } else {
+    showMessage(URNS[i].name + '復色 · 河床光帶相連', 5);
+  }
+  if (i >= URNS.length - 1) {
+    state.phase = 'settle';
+    state.settled = true;
+    state.settleAt = state.time;
+    state.glowTarget = 1;
+    audio.settle();
+  } else {
+    state.urnIndex = i + 1;
+    state.phase = 'collect';
+    state.glowTarget = Math.max(state.glowTarget, CLUSTER_ROUTE_T[state.urnIndex]);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Driving. WASD / arrows: W sails forward, S brakes and reverses, A/D steer
+// harder at speed. The cart hugs the terrain and leans into turns; the glass
+// gate blocks the riverbed until it has sunk.
+// ---------------------------------------------------------------------------
+function updateCart(dt) {
+  const cart = state.cart;
+  const forward = keys.has('KeyW') || keys.has('ArrowUp');
+  const back = keys.has('KeyS') || keys.has('ArrowDown');
+  const left = keys.has('KeyA') || keys.has('ArrowLeft');
+  const right = keys.has('KeyD') || keys.has('ArrowRight');
+
+  const maxSpeed = 22;
+  if (forward) cart.speed += 13 * dt;
+  else if (back) cart.speed -= 16 * dt;
+  else cart.speed -= cart.speed * 0.55 * dt;
+  cart.speed = clamp(cart.speed, -7, maxSpeed);
+
+  const steerAuthority = clamp(Math.abs(cart.speed) / 9, 0, 1);
+  const turnRate = 0.85 * steerAuthority * (cart.speed < 0 ? -1 : 1);
+  if (left) cart.heading += turnRate * dt;
+  if (right) cart.heading -= turnRate * dt;
+  const targetRoll = (left ? 0.06 : 0) + (right ? -0.06 : 0);
+  cart.roll = lerp(cart.roll, targetRoll * steerAuthority, 1 - Math.exp(-dt * 5));
+
+  const nextX = cart.x + Math.sin(cart.heading) * cart.speed * dt;
+  const nextZ = cart.z + Math.cos(cart.heading) * cart.speed * dt;
+
+  // Gate collision: a wall across the riverbed until it sinks.
+  if (state.gateSink < 0.85) {
+    const gateDist = Math.hypot(nextX - GATE.x, nextZ - GATE.z);
+    const nowDist = Math.hypot(cart.x - GATE.x, cart.z - GATE.z);
+    if (gateDist < 15 && gateDist < nowDist) {
+      cart.speed = Math.min(cart.speed, 0);
+      if (state.time > state.messageUntil - 3) {
+        showMessage('玻璃門未開 · 先為青瓮送雨種', 3);
+      }
+    } else {
+      cart.x = nextX;
+      cart.z = nextZ;
+    }
+  } else {
+    cart.x = nextX;
+    cart.z = nextZ;
+  }
+
+  cart.x = clamp(cart.x, -980, 980);
+  cart.z = clamp(cart.z, -980, 980);
+
+  // Sit on the sand, pitched by the slope under the sleds.
+  const groundY = heightAt(cart.x, cart.z);
+  cart.y = lerp(cart.y || groundY, groundY + 0.05, 1 - Math.exp(-dt * 10));
+  const aheadY = heightAt(
+    cart.x + Math.sin(cart.heading) * 4,
+    cart.z + Math.cos(cart.heading) * 4,
+  );
+  const behindY = heightAt(
+    cart.x - Math.sin(cart.heading) * 4,
+    cart.z - Math.cos(cart.heading) * 4,
+  );
+  cart.pitch = lerp(cart.pitch, Math.atan2(behindY - aheadY, 8) * 0.8, 1 - Math.exp(-dt * 6));
+
+  audio.setWind(clamp(Math.abs(cart.speed) / maxSpeed, 0, 1));
+  if (Math.abs(cart.speed) > 2) state.titlePlate = false;
+}
+
+function updateWorld(dt) {
+  for (let i = 0; i < URNS.length; i++) {
+    const diff = state.urnTarget[i] - state.urnFill[i];
+    if (Math.abs(diff) > 0.0005) {
+      state.urnFill[i] += clamp(diff, -dt * 0.22, dt * 0.22);
     }
   }
-  if (state.awakened[0] && state.gateSink < 1) {
+  state.glowT = lerp(state.glowT, state.glowTarget, 1 - Math.exp(-dt * 0.7));
+  if (state.gateOpening && state.gateSink < 1) {
     state.gateSink = Math.min(1, state.gateSink + dt / 4);
-    if (refreshDue || state.gateSink >= 1) refreshGate();
   }
-  const fwd = (keys.has('w') || keys.has('arrowup') ? 1 : 0) - (keys.has('s') || keys.has('arrowdown') ? 1 : 0);
-  const turn = (keys.has('a') || keys.has('arrowleft') ? 1 : 0) - (keys.has('d') || keys.has('arrowright') ? 1 : 0);
-  if (state.mode === 'cart') {
-    const cart = state.cart;
-    cart.heading += turn * 1.15 * dt * (cart.speed < -0.5 ? -1 : 1);
-    const target = fwd * 24;
-    cart.speed += (target - cart.speed) * Math.min(1, dt * (fwd ? 0.9 : 1.8));
-    const nx = cart.x + Math.cos(cart.heading) * cart.speed * dt;
-    const nz = cart.z + Math.sin(cart.heading) * cart.speed * dt;
-    // Too steep in the travel direction (forward or reverse): the cart
-    // refuses the cliff face instead of climbing it.
-    const dir = cart.speed < 0 ? -1 : 1;
-    const rise = groundHeight(nx + Math.cos(cart.heading) * 5 * dir, nz + Math.sin(cart.heading) * 5 * dir)
-      - groundHeight(cart.x, cart.z);
-    if (rise > 4.2 && cart.speed !== 0) { cart.speed = 0; say('崖太陡，帆馱車爬不上去 · 回到河床'); }
-    else if (!state.awakened[0] && state.gateSink < 0.6
-      && Math.hypot(nx - GATE.x, nz - GATE.z) < 20) {
-      cart.speed = 0; say('玻璃峽口還關著 · 先讓青瓮返色');
-    } else {
-      cart.x = Math.min(1880, Math.max(-90, nx));
-      cart.z = Math.min(1880, Math.max(-90, nz));
-    }
-  } else {
-    const foot = state.foot;
-    foot.heading += turn * 2.2 * dt;
-    const speed = fwd * 8;
-    const nx = foot.x + Math.cos(foot.heading) * speed * dt;
-    const nz = foot.z + Math.sin(foot.heading) * speed * dt;
-    // Slope judged 3 m ahead, not per frame: a per-frame rise is always
-    // tiny, which let the picker walk straight up cliff faces.
-    const ahead = groundHeight(foot.x + Math.cos(foot.heading) * 3 * Math.sign(fwd || 1),
-      foot.z + Math.sin(foot.heading) * 3 * Math.sign(fwd || 1));
-    if (fwd === 0 || ahead - groundHeight(foot.x, foot.z) < 2.4) {
-      foot.x = Math.min(1880, Math.max(-90, nx));
-      foot.z = Math.min(1880, Math.max(-90, nz));
-    }
-  }
-}
-
-// ---- characters ------------------------------------------------------------
-// The picker: star-disc head, slate cloak cone. Rides the cart or walks.
-function buildPicker(mb, x, y, z, heading, holdingColor) {
-  const c = Math.cos(heading), s = Math.sin(heading);
-  const at = (dx, dy, dz) => [x + dx * c - dz * s, y + dy, z + dx * s + dz * c];
-  mb.cone(x, y, z, 0.85, 1.9, [0.10, 0.13, 0.22], 9); // cloak: near-black slate silhouette
-  // Star disc: a flat brass ring with a dark face, tilted toward travel.
-  const discC = at(0.1, 2.15, 0);
-  for (let i = 0; i < 12; i++) {
-    const a0 = (i / 12) * Math.PI * 2, a1 = ((i + 1) / 12) * Math.PI * 2;
-    const rim = (a, r) => at(0.1 + Math.cos(a) * r * 0.35, 2.15 + Math.sin(a) * r, Math.cos(a) * r * 0.94);
-    mb.quad(rim(a0, 0.50), rim(a0, 0.72), rim(a1, 0.72), rim(a1, 0.50), [0.98, 0.66, 0.10]);
-    mb.tri(discC, rim(a1, 0.50), rim(a0, 0.50), [0.05, 0.07, 0.10]);
-  }
-  // Scarf in basin teal and two arms: the silhouette reads as a person,
-  // not a cone with a disc, when the contact sheet shrinks it.
-  // Slim scarf ring tight to the neck, not a floating teal bar.
-  mb.box(...at(0.05, 1.82, 0), 0.42, 0.15, 0.70, [0.0, 0.55, 0.48], -heading);
-  // Arms hug the cloak cone (start dz 0.16, hands dz 0.42) so no detached
-  // dark slab floats beside the body at screenshot scale.
-  mb.quad(at(0.12, 1.52, 0.16), at(0.26, 1.52, 0.34), at(0.68, 1.04, 0.42), at(0.52, 1.04, 0.28),
-    [0.10, 0.13, 0.22]);
-  mb.quad(at(0.26, 1.52, -0.34), at(0.12, 1.52, -0.16), at(0.52, 1.04, -0.28), at(0.68, 1.04, -0.42),
-    [0.10, 0.13, 0.22]);
-  if (holdingColor) {
-    const hand = at(0.85, 1.55, 0);
-    mb.crystal(hand[0], hand[1], hand[2], 0.22, 0.85, holdingColor);
-  }
-}
-
-// The sail-cart: sled hull, mast, three-stripe triangular glass sail.
-function buildCart(mb, cart, pickerAboard, holdingColor) {
-  // Skid bottom sits at dy=0 and the actor transform scales 1.9x about
-  // the ground, so any base lift here is nearly doubled on screen:
-  // +0.55 floated the skids ~1.05 m over the sand (real-GPU report).
-  const y = groundHeight(cart.x, cart.z) + 0.03;
-  const c = Math.cos(cart.heading), s = Math.sin(cart.heading);
-  // Slope fit: the cart used to stay level on a side slope, burying the
-  // uphill skid in the sand (crossing frame, Gemini v6 review: ground
-  // under the left skid ran +0.28..+0.68 m over the cart centre).
-  // Sample the ground plane in the cart frame and tilt every vertex by
-  // it. Local dy maps through the same 1.9x actor scale as dx/dz, so
-  // the offset is simply world slope x local offset. Clamped so cliff
-  // edges tilt the cart, never flip it.
-  const clampSlope = (v) => Math.max(-0.25, Math.min(0.25, v));
-  const slopeAlong = clampSlope(
-    (groundHeight(cart.x + c * 5, cart.z + s * 5) - groundHeight(cart.x - c * 5, cart.z - s * 5)) / 10);
-  const slopeAcross = clampSlope(
-    (groundHeight(cart.x - s * 2.5, cart.z + c * 2.5) - groundHeight(cart.x + s * 2.5, cart.z - c * 2.5)) / 5);
-  const at = (dx, dy, dz) => [cart.x + dx * c - dz * s,
-    y + dy + slopeAlong * dx + slopeAcross * dz, cart.z + dx * s + dz * c];
-  // Streamlined wooden boat hull on glaze skids — tapered bow and stern,
-  // teal glaze strake along the side; never a brown rectangular box.
-  const wood = [0.36, 0.22, 0.12], woodDark = [0.24, 0.15, 0.08], glazeSide = [0.05, 0.55, 0.50];
-  const deckY = 1.35, keelY = 0.35;
-  const bow = at(3.6, deckY - 0.15, 0), sternL = at(-2.9, deckY, -1.05), sternR = at(-2.9, deckY, 1.05);
-  const midL = at(0.4, deckY, -1.35), midR = at(0.4, deckY, 1.35);
-  const keelF = at(2.2, keelY, 0), keelB = at(-2.4, keelY + 0.15, 0);
-  mb.quad(sternL, midL, bow, at(-0.6, deckY + 0.05, 0), wood); // deck port half
-  mb.quad(at(-0.6, deckY + 0.05, 0), bow, midR, sternR, wood);
-  mb.quad(midL, sternL, keelB, keelF, glazeSide); // port strake
-  mb.quad(sternR, midR, keelF, keelB, glazeSide.map((v) => v * 0.82));
-  mb.tri(bow, midL, keelF, woodDark);
-  mb.tri(midR, bow, keelF, woodDark);
-  mb.quad(sternR, sternL, keelB, keelB, woodDark);
-  mb.box(...at(-2.35, 1.55, 0), 1.15, 0.85, 2.0, [0.44, 0.28, 0.14], -cart.heading); // cargo bin
-  // Pale-wood rim trim on the bin's top edge so it reads as built craft.
-  for (const dz of [-0.97, 0.97]) {
-    mb.box(...at(-2.35, 2.0, dz), 1.25, 0.12, 0.12, [0.74, 0.54, 0.31], -cart.heading);
-  }
-  for (const dx of [-2.92, -1.78]) {
-    mb.box(...at(dx, 2.0, 0), 0.12, 0.12, 2.06, [0.74, 0.54, 0.31], -cart.heading);
-  }
-  mb.box(...at(0.4, deckY + 0.12, 0), 3.6, 0.16, 1.7, [0.52, 0.35, 0.18], -cart.heading); // deck plank
-  for (const side of [-1, 1]) {
-    // Glaze skids, tips curving up at the bow. Three segments so each
-    // section sits at its own slope height (a box cannot pitch); the
-    // steps are centimetres at screenshot scale.
-    for (const segX of [-2.27, -0.4, 1.47]) {
-      mb.box(...at(segX, 0.10, side * 1.18), 1.88, 0.20, 0.30, [0.08, 0.62, 0.56], -cart.heading);
-    }
-    mb.quad(at(2.3, 0.02, side * 1.18), at(2.3, 0.22, side * 1.18),
-      at(3.5, 0.85, side * 1.05), at(3.5, 0.62, side * 1.05), [0.08, 0.62, 0.56]);
-    mb.quad(at(0.9, 0.2, side * 1.18), at(1.15, 0.2, side * 1.18),
-      at(0.65, 1.0, side * 1.05), at(0.4, 1.0, side * 1.05), woodDark);
-    mb.quad(at(-2.0, 0.2, side * 1.18), at(-1.75, 0.2, side * 1.18),
-      at(-2.1, 1.0, side * 0.95), at(-2.35, 1.0, side * 0.95), woodDark);
-  }
-  mb.box(...at(0.4, 3.1, 0), 0.24, 4.6, 0.24, [0.16, 0.10, 0.05], -cart.heading); // mast
-  // Triangular sail in three vertical stripes: red, gold, teal — deepened
-  // so the cart silhouette pops against pale sand at thumbnail size.
-  const stripes = [[0.78, 0.02, 0.06], [0.94, 0.52, 0.02], [0.0, 0.48, 0.42]];
-  // Sail as a subdivided surface bulging forward with the wind, so its
-  // curve reads in a still frame; three stripes across its width.
-  const sailPt = (u, v) => { // u across (-1..1), v base->apex (0..1)
-    const bulge = Math.sin(v * Math.PI) * (1 - u * u) * 0.85;
-    return at(-1.5 + (0.4 + 1.5) * v + bulge, 1.7 + (5.6 - 1.7) * v, u * 1.9 * (1 - v * 0.93));
-  };
-  for (let i = 0; i < 3; i++) {
-    const u0 = -1 + i * (2 / 3), u1 = -1 + (i + 1) * (2 / 3);
-    const rows = 5, cols = 3;
-    for (let r = 0; r < rows; r++) {
-      for (let q = 0; q < cols; q++) {
-        const ua = u0 + (u1 - u0) * q / cols, ub = u0 + (u1 - u0) * (q + 1) / cols;
-        const va = r / rows, vb = (r + 1) / rows;
-        mb.quad(sailPt(ua, va), sailPt(ub, va), sailPt(ub, vb), sailPt(ua, vb), stripes[i]);
-        mb.quad(sailPt(ub, va), sailPt(ua, va), sailPt(ua, vb), sailPt(ub, vb), stripes[i].map((v) => v * 0.8));
+  // Gentle auto-prompt when the player rolls into range.
+  if (!state.shotMode && state.started && !state.settled) {
+    if (state.phase === 'collect') {
+      const c = CLUSTERS[state.urnIndex];
+      if (distanceTo(c.x, c.z) < 46 && state.time > state.messageUntil) {
+        showMessage('已抵達晶簇 · 按 E 採集雨種', 2.5);
+      }
+    } else if (state.phase === 'deliver') {
+      const u = URNS[state.urnIndex];
+      if (distanceTo(u.x, u.z) < u.radius * 0.72 && state.time > state.messageUntil) {
+        showMessage('已抵達瓮心 · 按 E 送雨種', 2.5);
       }
     }
   }
-  // Hull trim, sail battens and rigging struts: close-up craft detail.
-  for (const side of [-1, 1]) {
-    mb.box(...at(0, 1.18, side * 1.28), 5.7, 0.20, 0.10, [0.95, 0.62, 0.10], -cart.heading);
-    mb.quad(at(2.6, 0.35, side * 1.15), at(2.85, 0.35, side * 1.15),
-      at(0.55, 2.6, side * 0.18), at(0.30, 2.6, side * 0.18), [0.16, 0.10, 0.05]);
+}
+
+// Follow camera: trails behind the sail, rises with speed, never clips sand.
+function updateCamera(dt) {
+  if (state.shotMode) return;
+  const cart = state.cart;
+  const desiredYaw = cart.heading + Math.PI;
+  let delta = desiredYaw - state.camYaw;
+  while (delta > Math.PI) delta -= Math.PI * 2;
+  while (delta < -Math.PI) delta += Math.PI * 2;
+  state.camYaw += delta * (1 - Math.exp(-dt * 1.6));
+  const dist = 30 + Math.abs(cart.speed) * 0.55;
+  const eyeX = cart.x + Math.sin(state.camYaw) * dist;
+  const eyeZ = cart.z + Math.cos(state.camYaw) * dist;
+  const eyeY = Math.max(heightAt(eyeX, eyeZ) + 9, cart.y + 13 + Math.abs(cart.speed) * 0.22);
+  state.camera.eye = [
+    lerp(state.camera.eye[0], eyeX, 1 - Math.exp(-dt * 4)),
+    lerp(state.camera.eye[1], eyeY, 1 - Math.exp(-dt * 4)),
+    lerp(state.camera.eye[2], eyeZ, 1 - Math.exp(-dt * 4)),
+  ];
+  state.camera.target = [
+    cart.x + Math.sin(cart.heading) * 14,
+    cart.y + 4.5,
+    cart.z + Math.cos(cart.heading) * 14,
+  ];
+  state.camera.fov = 1.02;
+}
+
+// ---------------------------------------------------------------------------
+// HUD, drawn on a 2D canvas above the WebGL frame: circular minimap with the
+// five urns and route, task card, tutorial card, title plate, settlement.
+// ---------------------------------------------------------------------------
+function resizeHud() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.floor(hud.clientWidth * dpr);
+  const h = Math.floor(hud.clientHeight * dpr);
+  if (hud.width !== w || hud.height !== h) {
+    hud.width = w;
+    hud.height = h;
   }
-  for (const t of [0.30, 0.55, 0.78]) {
-    // Battens thinned ~45%, ends inside the sail edge, warm ochre wood.
-    const yB = 1.7 + (5.6 - 1.7) * t, half = 1.9 * (1 - t * 0.93) * 0.92;
-    mb.box(...at(-1.5 + (0.4 + 1.5) * t, yB, 0), 0.08, 0.08, half * 2, [0.353, 0.243, 0.169], -cart.heading);
+  return { w: hud.clientWidth, h: hud.clientHeight, dpr };
+}
+
+function roundRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function drawMinimap(ctx, cx, cy, radius) {
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(16, 24, 34, 0.82)';
+  ctx.fill();
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+  ctx.stroke();
+  ctx.clip();
+
+  const scale = radius / 1080;
+  const px = (x) => cx + x * scale;
+  const pz = (z) => cy - z * scale;
+
+  // Route line, lit portion brighter.
+  ctx.lineWidth = 2.4;
+  ctx.strokeStyle = 'rgba(245, 158, 11, 0.55)';
+  ctx.beginPath();
+  ROUTE.points.forEach((p, i) => {
+    if (i === 0) ctx.moveTo(px(p.x), pz(p.z));
+    else ctx.lineTo(px(p.x), pz(p.z));
+  });
+  ctx.stroke();
+  ctx.strokeStyle = 'rgba(255, 190, 60, 0.95)';
+  ctx.beginPath();
+  let started = false;
+  for (const p of ROUTE.points) {
+    if (p.t > state.glowT) break;
+    if (!started) {
+      ctx.moveTo(px(p.x), pz(p.z));
+      started = true;
+    } else ctx.lineTo(px(p.x), pz(p.z));
   }
-  const mastTop = at(0.4, 5.85, 0);
-  mb.crystal(mastTop[0], mastTop[1], mastTop[2], 0.20, 0.8, holdingColor ?? [1, 0.82, 0.45]);
-  // Rain seeds already harvested ride visible in the cargo bin.
-  if (holdingColor) {
-    for (const dz of [-0.6, 0, 0.6]) {
-      const seed = at(-2.4, 2.15, dz);
-      mb.crystal(seed[0], seed[1], seed[2], 0.30, 1.0, holdingColor);
+  ctx.stroke();
+
+  // Clusters as small diamonds, urns as rings that fill with glaze.
+  CLUSTERS.forEach((c, i) => {
+    if (state.collected[i]) return;
+    ctx.save();
+    ctx.translate(px(c.x), pz(c.z));
+    ctx.rotate(Math.PI / 4);
+    ctx.fillStyle = URNS[i].css;
+    ctx.fillRect(-3.4, -3.4, 6.8, 6.8);
+    ctx.restore();
+  });
+  URNS.forEach((u, i) => {
+    ctx.beginPath();
+    ctx.arc(px(u.x), pz(u.z), 8.5, 0, Math.PI * 2);
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = u.css;
+    ctx.stroke();
+    if (state.urnFill[i] > 0.05) {
+      ctx.beginPath();
+      ctx.arc(px(u.x), pz(u.z), 8.5 * Math.min(1, state.urnFill[i] + 0.25), 0, Math.PI * 2);
+      ctx.fillStyle = u.css;
+      ctx.globalAlpha = 0.35 + state.urnFill[i] * 0.65;
+      ctx.fill();
+      ctx.globalAlpha = 1;
     }
-  }
-  // Task lantern on the prow, coloured for the current basin.
-  const lantern = at(3.6, 1.9, 0);
-  mb.crystal(lantern[0], lantern[1], lantern[2], 0.3, 1.1, holdingColor ?? [1, 0.82, 0.45]);
-  if (pickerAboard) {
-    const seat = at(2.05, 1.50, 0.55);
-    buildPicker(mb, seat[0], seat[1], seat[2], cart.heading, holdingColor);
-  }
-}
-
-// ---- meshes ----------------------------------------------------------------
-let terrainMesh, riverCore, riverHalo, landmarkSolid, landmarkGlow, basinSolid, basinGlow, gateMesh;
-function refreshBasins() {
-  renderer.dispose(basinSolid); renderer.dispose(basinGlow);
-  const built = buildBasins(state.awakened, state.wakeProgress);
-  basinSolid = renderer.upload(built.solid);
-  basinGlow = renderer.upload(built.glow);
-}
-function refreshGate() {
-  renderer.dispose(gateMesh);
-  gateMesh = renderer.upload(buildGate(state.gateSink));
-}
-function buildStatic() {
-  terrainMesh = renderer.upload(buildTerrain());
-  const river = buildRiver();
-  riverCore = renderer.upload(river.core);
-  riverHalo = renderer.upload(river.halo);
-  const landmarks = buildLandmarks();
-  landmarkSolid = renderer.upload(landmarks.solid);
-  landmarkGlow = renderer.upload(landmarks.glow);
-  refreshBasins();
-  refreshGate();
-}
-
-// ---- HUD: Atlas minimap + task plate ---------------------------------------
-function drawAtlas(cx, cy, radius) {
-  const map = (x, z) => [
-    cx + ((x + 128) / 2048 - 0.5) * radius * 1.72,
-    cy - ((z + 128) / 2048 - 0.5) * radius * 1.72,
-  ];
-  hud.save();
-  hud.beginPath(); hud.arc(cx, cy, radius, 0, Math.PI * 2);
-  hud.fillStyle = 'rgba(27,36,48,0.82)'; hud.fill();
-  hud.lineWidth = 3; hud.strokeStyle = 'rgba(247,244,238,0.9)'; hud.stroke();
-  hud.clip();
-  // River network on the map.
-  hud.strokeStyle = 'rgba(255,196,92,0.95)'; hud.lineWidth = 3; hud.lineCap = 'round';
-  const routes = [
-    [[120, 80], [460, 40], [820, 150], [980, 260], [1260, 580], [1180, 960], [1060, 1140]],
-    [[980, 260], [600, 600], [500, 760]],
-    [[980, 260], [1460, 250], [1660, 280]],
-  ];
-  for (const route of routes) {
-    hud.beginPath();
-    route.forEach(([x, z], i) => { const [mx, my] = map(x, z); i ? hud.lineTo(mx, my) : hud.moveTo(mx, my); });
-    hud.stroke();
-  }
-  // Five urns: hollow = asleep, solid glaze = awake, ring = current task.
-  OASES.forEach((o, i) => {
-    const [mx, my] = map(o.x, o.z);
-    hud.beginPath(); hud.arc(mx, my, 9, 0, Math.PI * 2);
-    if (state.awakened[i]) { hud.fillStyle = o.css; hud.fill(); }
-    else { hud.fillStyle = '#39414c'; hud.fill(); hud.lineWidth = 3; hud.strokeStyle = o.css; hud.stroke(); }
-    if (i === state.taskIndex && !state.finished) {
-      hud.beginPath(); hud.arc(mx, my, 15, 0, Math.PI * 2);
-      hud.lineWidth = 3; hud.strokeStyle = '#ffd873'; hud.stroke();
+    if (i === state.urnIndex && !state.settled) {
+      ctx.beginPath();
+      ctx.arc(px(u.x), pz(u.z), 13 + Math.sin(state.time * 3) * 2, 0, Math.PI * 2);
+      ctx.lineWidth = 1.6;
+      ctx.strokeStyle = 'rgba(255,255,255,0.8)';
+      ctx.stroke();
     }
   });
-  // Current geode sparkles until its seed is picked.
-  if (!state.carrying && state.taskIndex < GEODES.length && !state.finished) {
-    const g = GEODES[state.taskIndex];
-    const [mx, my] = map(g.x, g.z);
-    hud.fillStyle = '#ffffff';
-    hud.beginPath();
-    hud.moveTo(mx, my - 11); hud.lineTo(mx + 4, my); hud.lineTo(mx, my + 11); hud.lineTo(mx - 4, my);
-    hud.closePath(); hud.fill();
-  }
-  // Player arrow.
-  const p = playerPos();
-  const [px, py] = map(p.x, p.z);
-  hud.save(); hud.translate(px, py); hud.rotate(-p.heading);
-  hud.fillStyle = '#ffffff';
-  hud.beginPath(); hud.moveTo(10, 0); hud.lineTo(-7, -6); hud.lineTo(-7, 6); hud.closePath(); hud.fill();
-  hud.restore();
-  hud.restore();
+
+  // Cart arrow.
+  ctx.save();
+  ctx.translate(px(state.cart.x), pz(state.cart.z));
+  ctx.rotate(Math.atan2(Math.sin(state.cart.heading), -Math.cos(state.cart.heading)) + Math.PI);
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath();
+  ctx.moveTo(0, -8);
+  ctx.lineTo(5, 6);
+  ctx.lineTo(0, 3);
+  ctx.lineTo(-5, 6);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+  ctx.restore();
+
+  // Five progress dots under the map.
+  URNS.forEach((u, i) => {
+    const dx = cx - radius + 14 + i * 30;
+    const dy = cy + radius + 22;
+    ctx.beginPath();
+    ctx.arc(dx, dy, 9, 0, Math.PI * 2);
+    if (state.urnFill[i] > 0.9) {
+      ctx.fillStyle = u.css;
+      ctx.fill();
+    } else {
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = u.css;
+      ctx.stroke();
+      if (state.urnFill[i] > 0.05) {
+        ctx.beginPath();
+        ctx.arc(dx, dy, 9 * state.urnFill[i], 0, Math.PI * 2);
+        ctx.fillStyle = u.css;
+        ctx.fill();
+      }
+    }
+  });
 }
 
 function taskText() {
-  if (state.finished) return ['旱海已醒', '五瓮已復色'];
-  const o = OASES[state.taskIndex];
-  const p = playerPos();
-  const target = state.carrying ? o : GEODES[state.taskIndex];
-  const dist = Math.hypot(p.x - target.x, p.z - target.z);
-  if (state.waking >= 0) return [`${o.name} · 返色中`, '植物與光環正在醒來'];
-  // "Arrived" must match interact()'s real radii (30 geode / 34 basin);
-  // under 100 m count metres so the plate never reads "0.0 里外".
-  if (dist < (state.carrying ? 34 : 30)) {
-    return state.carrying
-      ? [`${o.name} · 送雨種`, '已抵達瓮心 · 按 E 送雨種']
-      : [`${o.name} · 取雨種`, state.mode === 'foot' ? '已抵達晶簇 · 按 E 採集' : '已抵達晶簇 · 按 F 下車採集'];
-  }
-  const away = dist < 100 ? `${Math.round(dist)} 米` : `${(dist / 1000).toFixed(1)} 里`;
-  return state.carrying
-    ? [`${o.name} · 送雨種`, `前路 ${away} · 到瓮心按 E`]
-    : [`${o.name} · 取雨種`, `晶簇在 ${away}外 · 下車走近按 E`];
-}
-
-function drawHud(w, h, shotMode) {
-  // HUD is authored in CSS/design pixels; scale into the backing store.
-  hud.setTransform(renderScale, 0, 0, renderScale, 0, 0);
-  hud.clearRect(0, 0, w, h);
-  drawAtlas(78, 78, 58);
-  // Task plate, top right.
-  const [title, sub] = taskText();
-  const plateW = 262, plateX = w - plateW - 20, plateY = 20;
-  hud.fillStyle = 'rgba(27,36,48,0.88)';
-  hud.beginPath(); hud.roundRect(plateX, plateY, plateW, 66, 12); hud.fill();
-  const accent = state.finished ? '#ffd873' : OASES[state.taskIndex].css;
-  hud.fillStyle = accent; hud.fillRect(plateX, plateY + 9, 7, 48);
-  hud.fillStyle = '#f7f4ee';
-  hud.font = '700 25px "Noto Sans TC", "PingFang TC", sans-serif';
-  hud.fillText(title, plateX + 22, plateY + 33);
-  hud.font = '400 16px "Noto Sans TC", "PingFang TC", sans-serif';
-  hud.fillStyle = 'rgba(247,244,238,0.85)';
-  hud.fillText(sub, plateX + 22, plateY + 56);
-  // Progress pips under the atlas.
-  OASES.forEach((o, i) => {
-    hud.beginPath(); hud.arc(34 + i * 26, 154, 8.5, 0, Math.PI * 2);
-    hud.fillStyle = state.awakened[i] ? o.css : 'rgba(27,36,48,0.55)';
-    hud.fill();
-    hud.lineWidth = 2.5; hud.strokeStyle = o.css; hud.stroke();
-  });
-  if (shotMode === '1') {
-    // Pale halo behind the title so it stays legible over bright sand.
-    hud.save();
-    // Faint warm backing so title/subtitle survive bright sand at 768px.
-    hud.fillStyle = 'rgba(14,22,30,0.52)';
-    // Tight to the left edge and clear of the cart's skid/stern.
-    hud.beginPath(); hud.roundRect(8, h - 82, 240, 72, 12); hud.fill();
-    hud.shadowColor = 'rgba(14,22,30,0.65)';
-    hud.shadowBlur = 7;
-    hud.font = '700 34px "Noto Sans TC", "PingFang TC", sans-serif';
-    hud.fillStyle = '#f7f4ee';
-    hud.fillText('《琉璃旱海》', 20, h - 52);
-    hud.fillText('《琉璃旱海》', 20, h - 52);
-    hud.font = '600 15px "Noto Sans TC", "PingFang TC", sans-serif';
-    hud.fillText('駕帆馱車 · 送雨種 · 喚醒五瓮', 22, h - 24);
-    hud.fillText('駕帆馱車 · 送雨種 · 喚醒五瓮', 22, h - 24);
-    hud.restore();
-  }
-  if (!shotMode) {
-    const elapsed = (performance.now() - state.startedAt) / 1000;
-    if (elapsed < 50 && !state.finished) {
-      hud.fillStyle = 'rgba(27,36,48,0.78)';
-      hud.beginPath(); hud.roundRect(24, h - 118, 470, 94, 12); hud.fill();
-      hud.fillStyle = '#f7f4ee';
-      hud.font = '600 19px "Noto Sans TC", "PingFang TC", sans-serif';
-      hud.fillText('你是拾色人，駕帆馱車順發光河床走', 44, h - 86);
-      hud.font = '400 17px "Noto Sans TC", "PingFang TC", sans-serif';
-      hud.fillText('W A S D 駕駛 · 滑鼠拖曳看四周 · F 上下車', 44, h - 58);
-      hud.fillText('下車走近同色晶簇按 E 取雨種，再送進同色瓮', 44, h - 34);
-    }
-    if (state.message && performance.now() < state.messageUntil) {
-      hud.font = '600 21px "Noto Sans TC", "PingFang TC", sans-serif';
-      const tw = hud.measureText(state.message).width;
-      hud.fillStyle = 'rgba(27,36,48,0.85)';
-      hud.beginPath(); hud.roundRect((w - tw) / 2 - 22, h - 76, tw + 44, 46, 23); hud.fill();
-      hud.fillStyle = '#f7f4ee';
-      hud.fillText(state.message, (w - tw) / 2, h - 45);
-    }
-    if (state.finished) {
-      hud.fillStyle = 'rgba(27,36,48,0.72)';
-      hud.fillRect(0, 0, w, h);
-      hud.textAlign = 'center';
-      hud.fillStyle = '#f7f4ee';
-      hud.font = '700 54px "Noto Sans TC", "PingFang TC", sans-serif';
-      hud.fillText('旱海已醒', w / 2, h / 2 - 30);
-      hud.font = '400 22px "Noto Sans TC", "PingFang TC", sans-serif';
-      hud.fillText('五座瓮各自回到了自己的顏色。發光的河床會留給後面的人。', w / 2, h / 2 + 18);
-      hud.font = '600 18px "Noto Sans TC", "PingFang TC", sans-serif';
-      hud.fillText('按 R 重新開始', w / 2, h / 2 + 56);
-      hud.font = '400 16px "Noto Sans TC", "PingFang TC", sans-serif';
-      hud.fillStyle = 'rgba(247,244,238,0.75)';
-      hud.fillText('概念原案：Grok（xAI）', w / 2, h - 36);
-      hud.textAlign = 'left';
-    }
-  }
-}
-
-// ---- Storyboard: four fixed frames -----------------------------------------
-// Each stages a real game state (same simulation objects, same renderer) so a
-// screenshot is the game itself, never a mock-up.
-function stageStoryboard(shot) {
-  if (shot === '1') {
-    // Cover: cart left foreground, river centre, half-glazed 青瓮 right.
-    state.cart = { x: 668, z: 98, heading: 0.34, speed: 0 };
-    state.taskIndex = 0; state.carrying = true;
-    // Left-rear oblique (~32 deg off the stern, slightly high): sail curve,
-    // hull strake and star-disc driver all read; cart sits left foreground.
-    const back = [-Math.cos(0.34), -Math.sin(0.34)];
-    const left = [-back[1], back[0]];
-    const eye = [668 + back[0] * 34 - left[0] * 20, 0, 98 + back[1] * 34 - left[1] * 20];
-    eye[1] = groundHeight(eye[0], eye[2]) + 13;
-    return { eye, target: [852, 18, 180], fov: 42 };
-  }
-  if (shot === '2') {
-    // Crossing: low behind the cart in the red slot canyon, seed aboard.
-    state.awakened[0] = true; state.gateSink = 1;
-    state.taskIndex = 1; state.carrying = true;
-    state.cart = { x: 668, z: 538, heading: Math.atan2(760 - 538, 500 - 668), speed: 0 };
-    const h = state.cart.heading;
-    // Low behind the stern, pulled back to 15 m (v4's 13 m put the mast
-    // crystal tip on the top edge) and pitched down slightly: cart large,
-    // glass cliffs flank the slot canyon, red basin at the vanishing point.
-    const back = [state.cart.x - Math.cos(h) * 17.5 - Math.sin(h) * 8,
-      state.cart.z - Math.sin(h) * 17.5 + Math.cos(h) * 8];
+  if (state.settled) return { title: '旱海已醒', sub: '五瓮已復色' };
+  const u = URNS[state.urnIndex];
+  if (state.phase === 'collect') {
+    const c = CLUSTERS[state.urnIndex];
+    const d = distanceTo(c.x, c.z);
+    const li = Math.max(0.1, d / 500).toFixed(1);
     return {
-      eye: [back[0], groundHeight(back[0], back[1]) + 6.5, back[1]],
-      target: [state.cart.x + Math.cos(h) * 34, groundHeight(state.cart.x, state.cart.z) + 3.5,
-        state.cart.z + Math.sin(h) * 34], fov: 56,
+      title: u.name + ' · 取雨種',
+      sub: d < 46 ? '已抵達晶簇 · 按 E 採集' : '前路 ' + li + ' 里 · 晶簇取雨種',
     };
   }
-  if (shot === '3') {
-    // Picking: on foot before the violet geode, cart parked behind.
-    state.awakened[0] = state.awakened[1] = state.awakened[2] = true;
-    state.gateSink = 1; state.taskIndex = 3; state.carrying = false;
-    state.mode = 'foot';
-    state.cart = { x: 844, z: 970, heading: 0.7, speed: 0 };
-    state.foot = { x: 891, z: 1027, heading: Math.atan2(1040 - 1027, 900 - 891) };
-    // Low eye looking slightly up (v4's +19 m read flat/top-down): the
-    // horizon and sky enter the top of frame, picker silhouetted against
-    // the geode — oblique tension, still readable at thumbnail size.
-    return { eye: [862, groundHeight(862, 998) + 5, 998], target: [902, 106, 1042], fov: 48 };
-  }
-  // 4: panorama — all five urns awake, river network lit, from 拍照台.
-  state.awakened = [true, true, true, true, true];
-  state.gateSink = 1; state.taskIndex = 5; state.finished = true;
-  state.cart = { x: 1620, z: 210, heading: -0.5, speed: 0 };
-  return { eye: [340, 395, 30], target: [1060, -10, 690], fov: 57 };
+  const d = distanceTo(u.x, u.z);
+  const li = Math.max(0.1, d / 500).toFixed(1);
+  return {
+    title: u.name + ' · 送雨種',
+    sub: d < u.radius * 0.72 ? '已抵達瓮心 · 按 E 送雨種' : '前路 ' + li + ' 里 · 到瓮心按 E',
+  };
 }
 
-// ---- frame -----------------------------------------------------------------
-let shotCamera = null;
-// Render scale: storyboard frames render at 2x (2560x960 backing store) and
-// are downscaled to the contest's 1280x480 — true supersampling, so edges
-// and HUD text stay crisp instead of aliasing. Live play follows the display
-// pixel ratio (capped at 2) for the same reason.
-let renderScale = 1;
-function resize() {
-  const w = SHOT ? 1280 : innerWidth;
-  const h = SHOT ? 480 : innerHeight;
-  renderScale = SHOT ? 2 : Math.min(1.5, Math.max(1, devicePixelRatio || 1));
-  for (const canvas of [glCanvas, hudCanvas]) {
-    canvas.width = Math.round(w * renderScale);
-    canvas.height = Math.round(h * renderScale);
-    canvas.style.width = `${w}px`; canvas.style.height = `${h}px`;
+function drawHud() {
+  const { w, h, dpr } = resizeHud();
+  const ctx = hudCtx;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  const unit = Math.min(w / 1280, h / 480) || 1;
+
+  drawMinimap(ctx, 86 * unit + 10, 86 * unit + 10, 74 * unit);
+
+  // Task card, top right, with the urn colour as its spine.
+  const task = taskText();
+  const cardW = 330 * unit;
+  const cardH = 86 * unit;
+  const cardX = w - cardW - 22 * unit;
+  const cardY = 22 * unit;
+  ctx.fillStyle = 'rgba(13, 22, 32, 0.86)';
+  roundRect(ctx, cardX, cardY, cardW, cardH, 14 * unit);
+  ctx.fill();
+  ctx.fillStyle = state.settled ? '#fbbf24' : URNS[state.urnIndex].css;
+  roundRect(ctx, cardX, cardY, 10 * unit, cardH, 5 * unit);
+  ctx.fill();
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '700 ' + Math.round(34 * unit) + 'px "Noto Sans TC", "PingFang TC", sans-serif';
+  ctx.textBaseline = 'top';
+  ctx.fillText(task.title, cardX + 30 * unit, cardY + 12 * unit);
+  ctx.font = '400 ' + Math.round(22 * unit) + 'px "Noto Sans TC", "PingFang TC", sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,0.82)';
+  ctx.fillText(task.sub, cardX + 30 * unit, cardY + 52 * unit);
+
+  // Tutorial card until the cart first moves.
+  if (!state.started && !state.shotMode) {
+    const tw = 430 * unit;
+    const th = 132 * unit;
+    const tx = (w - tw) / 2;
+    const ty = h - th - 34 * unit;
+    ctx.fillStyle = 'rgba(13, 22, 32, 0.82)';
+    roundRect(ctx, tx, ty, tw, th, 16 * unit);
+    ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '700 ' + Math.round(27 * unit) + 'px "Noto Sans TC", "PingFang TC", sans-serif';
+    ctx.fillText('駕帆馱車 · 送雨種 · 喚醒五瓮', tx + 28 * unit, ty + 18 * unit);
+    ctx.font = '400 ' + Math.round(22 * unit) + 'px "Noto Sans TC", "PingFang TC", sans-serif';
+    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+    ctx.fillText('W A S D 駕車 · 沿發光河床前行', tx + 28 * unit, ty + 58 * unit);
+    ctx.fillText('晶簇按 E 取雨種 · 瓮心按 E 送達', tx + 28 * unit, ty + 90 * unit);
+  }
+
+  // Title plate, bottom left, clear of the cart in the cover shot.
+  if (state.titlePlate) {
+    const tw = 330 * unit;
+    const th = 104 * unit;
+    const tx = 22 * unit;
+    const ty = h - th - 22 * unit;
+    ctx.fillStyle = 'rgba(90, 70, 55, 0.55)';
+    roundRect(ctx, tx, ty, tw, th, 14 * unit);
+    ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '700 ' + Math.round(40 * unit) + 'px "Noto Serif TC", "Songti TC", serif';
+    ctx.fillText('《琉璃旱海》', tx + 24 * unit, ty + 14 * unit);
+    ctx.font = '400 ' + Math.round(22 * unit) + 'px "Noto Sans TC", "PingFang TC", sans-serif';
+    ctx.fillStyle = 'rgba(255,255,255,0.9)';
+    ctx.fillText('駕帆馱車，送雨種，喚醒五瓮', tx + 26 * unit, ty + 64 * unit);
+  }
+
+  // Centre message toast.
+  if (state.message && state.time < state.messageUntil && !state.shotMode) {
+    ctx.font = '600 ' + Math.round(26 * unit) + 'px "Noto Sans TC", "PingFang TC", sans-serif';
+    const tw = ctx.measureText(state.message).width + 56 * unit;
+    const tx = (w - tw) / 2;
+    const ty = 30 * unit;
+    ctx.fillStyle = 'rgba(13, 22, 32, 0.78)';
+    roundRect(ctx, tx, ty, tw, 52 * unit, 26 * unit);
+    ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.textAlign = 'center';
+    ctx.fillText(state.message, w / 2, ty + 12 * unit);
+    ctx.textAlign = 'left';
+  }
+
+  if (state.settled && !state.shotMode) drawSettlement(ctx, w, h, unit);
+}
+
+function drawSettlement(ctx, w, h, unit) {
+  const age = state.time - state.settleAt;
+  const fade = clamp(age / 1.6, 0, 1);
+  ctx.fillStyle = 'rgba(10, 18, 28, ' + (0.42 * fade).toFixed(3) + ')';
+  ctx.fillRect(0, 0, w, h);
+  const pw = 560 * unit;
+  const ph = 300 * unit;
+  const px = (w - pw) / 2;
+  const py = (h - ph) / 2;
+  ctx.fillStyle = 'rgba(13, 24, 36, ' + (0.92 * fade).toFixed(3) + ')';
+  roundRect(ctx, px, py, pw, ph, 22 * unit);
+  ctx.fill();
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '700 ' + Math.round(54 * unit) + 'px "Noto Serif TC", "Songti TC", serif';
+  ctx.fillText('旱海已醒', w / 2, py + 42 * unit);
+  ctx.font = '400 ' + Math.round(25 * unit) + 'px "Noto Sans TC", "PingFang TC", sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,0.88)';
+  ctx.fillText('五瓮復色 · 光河相連 · 雨種歸海', w / 2, py + 118 * unit);
+  URNS.forEach((u, i) => {
+    const dx = w / 2 - 120 * unit + i * 60 * unit;
+    ctx.beginPath();
+    ctx.arc(dx, py + 182 * unit, 15 * unit, 0, Math.PI * 2);
+    ctx.fillStyle = u.css;
+    ctx.fill();
+  });
+  ctx.font = '400 ' + Math.round(21 * unit) + 'px "Noto Sans TC", "PingFang TC", sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,0.75)';
+  ctx.fillText('按 R 再走一趟旱海', w / 2, py + 224 * unit);
+  ctx.font = '400 ' + Math.round(17 * unit) + 'px "Noto Sans TC", "PingFang TC", sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,0.55)';
+  ctx.fillText('概念原案：Grok（xAI）', w / 2, py + ph - 34 * unit);
+  ctx.textAlign = 'left';
+}
+
+// ---------------------------------------------------------------------------
+// Storyboard shots. ?shot=1..4 pins state and camera to the four plates the
+// judges see; the same scenes are reachable in play.
+// ---------------------------------------------------------------------------
+function placeCart(x, z, heading) {
+  state.cart.x = x;
+  state.cart.z = z;
+  state.cart.heading = heading;
+  state.cart.y = heightAt(x, z) + 0.05;
+  state.cart.speed = 0;
+  state.cart.pitch = 0;
+  state.cart.roll = 0;
+}
+
+function setupShot(n) {
+  state.shotMode = true;
+  state.started = true;
+  state.titlePlate = n === 1;
+  if (n === 1) {
+    // Cover: cart foreground left, glowing riverbed leading to 青瓮 and the
+    // gate beyond, urn a third glazed.
+    state.urnIndex = 0;
+    state.phase = 'deliver';
+    state.carrying = true;
+    state.collected = [true, false, false, false, false];
+    state.urnFill = [0.3, 0, 0, 0, 0];
+    state.urnTarget = [0.3, 0, 0, 0, 0];
+    state.glowT = URN_ROUTE_T[0] * 0.92;
+    state.glowTarget = state.glowT;
+    placeCart(-738, 572, Math.atan2(-560 + 738, 460 - 572));
+    state.camera.eye = [-782, heightAt(-782, 606) + 19, 606];
+    state.camera.target = [-440, heightAt(-560, 460) + 2, 420];
+    state.camera.fov = 0.98;
+  } else if (n === 2) {
+    // Crossing: low behind the cart on the riverbed toward 赤峡, glass
+    // crystals flanking the road, 青瓮 already awake behind.
+    state.urnIndex = 1;
+    state.phase = 'deliver';
+    state.carrying = true;
+    state.collected = [true, true, false, false, false];
+    state.urnFill = [1, 0, 0, 0, 0];
+    state.urnTarget = [1, 0, 0, 0, 0];
+    state.gateSink = 1;
+    state.gateOpening = true;
+    state.glowT = URN_ROUTE_T[1] * 0.9;
+    state.glowTarget = state.glowT;
+    placeCart(408, 508, Math.atan2(620 - 408, 320 - 508));
+    const back = 26;
+    const sideX = Math.cos(state.cart.heading) * 17;
+    const sideZ = -Math.sin(state.cart.heading) * 17;
+    const eyeX = 408 - Math.sin(state.cart.heading) * back + sideX;
+    const eyeZ = 508 - Math.cos(state.cart.heading) * back + sideZ;
+    state.camera.eye = [eyeX, heightAt(eyeX, eyeZ) + 10, eyeZ];
+    state.camera.target = [545, heightAt(545, 395) + 8, 395];
+    state.camera.fov = 1.0;
+  } else if (n === 3) {
+    // Picking: cart beside the violet hero crystal, rings on the sand,
+    // 青 and 赤 already glazed on the minimap.
+    state.urnIndex = 3;
+    state.phase = 'collect';
+    state.carrying = false;
+    state.collected = [true, true, true, false, false];
+    state.urnFill = [1, 1, 1, 0, 0];
+    state.urnTarget = [1, 1, 1, 0, 0];
+    state.gateSink = 1;
+    state.gateOpening = true;
+    state.glowT = CLUSTER_ROUTE_T[3];
+    state.glowTarget = state.glowT;
+    const c = CLUSTERS[3];
+    placeCart(c.x - 18, c.z + 22, Math.atan2(18, -22));
+    state.camera.eye = [c.x - 36, heightAt(c.x - 36, c.z + 50) + 26, c.z + 50];
+    state.camera.target = [c.x + 8, heightAt(c.x, c.z) + 5, c.z - 10];
+    state.camera.fov = 0.95;
+  } else if (n === 4) {
+    // Awakened: high panorama over the joined river network, all five urns
+    // glazed and pillared, warm north wall behind.
+    state.urnIndex = 4;
+    state.phase = 'settle';
+    state.settled = true;
+    state.settleAt = -10;
+    state.carrying = false;
+    state.collected = [true, true, true, true, true];
+    state.urnFill = [1, 1, 1, 1, 1];
+    state.urnTarget = [1, 1, 1, 1, 1];
+    state.gateSink = 1;
+    state.gateOpening = true;
+    state.glowT = 1;
+    state.glowTarget = 1;
+    placeCart(-560, 460, 0.6);
+    state.camera.eye = [260, 520, 1020];
+    state.camera.target = [-160, -10, -80];
+    state.camera.fov = 0.92;
   }
 }
-addEventListener('resize', resize);
 
-function camera() {
-  if (shotCamera) return shotCamera;
-  const p = playerPos();
-  const dist = state.mode === 'cart' ? 42 : 24;
-  const yaw = p.heading + Math.PI + camYaw;
-  const eye = [
-    p.x + Math.cos(yaw) * dist * Math.cos(camPitch),
-    groundHeight(p.x, p.z) + 6 + dist * Math.sin(camPitch),
-    p.z + Math.sin(yaw) * dist * Math.cos(camPitch),
+if (SHOT) setupShot(Number(SHOT));
+state.cart.y = heightAt(state.cart.x, state.cart.z) + 0.05;
+if (!state.shotMode) {
+  state.camera.eye = [
+    state.cart.x - Math.sin(state.cart.heading) * 34,
+    state.cart.y + 16,
+    state.cart.z - Math.cos(state.cart.heading) * 34,
   ];
-  eye[1] = Math.max(eye[1], groundHeight(eye[0], eye[2]) + 4);
-  return { eye, target: [p.x + Math.cos(p.heading) * 14, groundHeight(p.x, p.z) + 5, p.z + Math.sin(p.heading) * 14], fov: 55 };
+  state.camera.target = [state.cart.x, state.cart.y + 5, state.cart.z];
+  state.camYaw = state.cart.heading + Math.PI;
 }
 
+// Headless verification hook: lets automated checks drive the full loop and
+// read state without reaching into module scope.
+window.__glassDrought = {
+  state,
+  interact,
+  deliver,
+  resetRun,
+  placeCart,
+  teleportToCluster(i) {
+    const c = CLUSTERS[i];
+    placeCart(c.x + 12, c.z + 12, 0);
+  },
+  teleportToUrn(i) {
+    const u = URNS[i];
+    placeCart(u.x + 20, u.z + 20, 0);
+  },
+};
+
+// ?autotest drives the whole five-urn loop headlessly and stamps the result
+// on the document, so automated checks can verify the game is completable.
+if (params.get('autotest')) {
+  const log = [];
+  for (let i = 0; i < URNS.length; i++) {
+    window.__glassDrought.teleportToCluster(i);
+    interact();
+    log.push('collect' + i + ':' + state.phase);
+    window.__glassDrought.teleportToUrn(i);
+    interact();
+    log.push('deliver' + i + ':' + state.phase);
+  }
+  document.body.dataset.autotest =
+    log.join(' ') + ' settled:' + state.settled + ' gate:' + state.gateOpening;
+}
+
+let lastTime = performance.now();
 function frame(now) {
-  const dt = Math.min(0.05, (now - (frame.last ?? now)) / 1000);
-  frame.last = now;
-  if (!SHOT) step(dt);
-  const w = glCanvas.width, h = glCanvas.height;
-  const cam = camera();
-  renderer.lastCam = cam.eye;
-  renderer.lastTarget = cam.target;
-  renderer.drawSky(w, h);
-  const mvp = multiply(perspective(cam.fov, w / h, 0.5, 9500), lookAt(cam.eye, cam.target));
-  renderer.draw(terrainMesh, mvp, cam.eye, 0);
-  renderer.draw(landmarkSolid, mvp, cam.eye, 0);
-  renderer.draw(basinSolid, mvp, cam.eye, 0.12);
-  renderer.draw(riverHalo, mvp, cam.eye, 0.9);
-  renderer.draw(riverCore, mvp, cam.eye, 0.55);
-  renderer.draw(landmarkGlow, mvp, cam.eye, 0.75);
-  renderer.draw(basinGlow, mvp, cam.eye, 0.8);
-  renderer.draw(gateMesh, mvp, cam.eye, 0.35);
-  // Dynamic actors, rebuilt each frame (a few hundred triangles).
-  const actors = new MeshBuilder();
-  const holding = (state.carrying || SHOT === '3') && state.taskIndex < OASES.length
-    ? OASES[state.taskIndex].glaze : null;
-  actors.transform = { x: state.cart.x, y: groundHeight(state.cart.x, state.cart.z), z: state.cart.z, scale: 1.9 };
-  buildCart(actors, state.cart, state.mode === 'cart', holding);
-  actors.transform = null;
-  if (state.mode === 'foot') {
-    actors.transform = { x: state.foot.x, y: groundHeight(state.foot.x, state.foot.z), z: state.foot.z, scale: 1.5 };
-    buildPicker(actors, state.foot.x, groundHeight(state.foot.x, state.foot.z) + 0.02,
-      state.foot.z, state.foot.heading, holding);
-    actors.transform = null;
+  const dt = Math.min(0.05, (now - lastTime) / 1000);
+  lastTime = now;
+  state.time += dt;
+  if (!state.shotMode) {
+    updateCart(dt);
+    updateCamera(dt);
   }
-  // Contact shadows, sail light-stream and rain-seed resonance rings.
-  // Storyboard frames use a fixed phase so screenshots stay reproducible;
-  // live play animates them.
-  const phase = SHOT ? 0.35 : now / 1000;
-  const fx = new MeshBuilder();
-  const cartGroundY = groundHeight(state.cart.x, state.cart.z);
-  fx.ellipse(state.cart.x, cartGroundY + 0.16, state.cart.z, 9.4, 5.0, -state.cart.heading, [0.26, 0.17, 0.11], 0.62);
-  if (state.mode === 'foot') {
-    fx.ellipse(state.foot.x, groundHeight(state.foot.x, state.foot.z) + 0.14, state.foot.z,
-      2.6, 1.9, -state.foot.heading, [0.26, 0.17, 0.11], 0.52);
-  }
-  const fxMesh = renderer.upload(fx);
-  renderer.draw(fxMesh, mvp, cam.eye, 0);
-  renderer.dispose(fxMesh);
-  const stream = new MeshBuilder();
-  {
-    // Wind-sail light stream: three coloured ribbons trailing the sail.
-    const back = [-Math.cos(state.cart.heading), -Math.sin(state.cart.heading)];
-    const side = [-back[1], back[0]];
-    const stripes = [[0.90, 0.10, 0.14], [1, 0.62, 0.08], [0.05, 0.75, 0.62]];
-    stripes.forEach((col, si) => {
-      const off = (si - 1) * 1.7;
-      let prev = null;
-      for (let i = 0; i <= 14; i++) {
-        const t = i / 14;
-        const along = 2.5 + t * 21;
-        const wave = Math.sin(phase * 2.4 + t * 7 + si * 1.7) * (0.35 + t * 1.5);
-        const cx = state.cart.x + back[0] * along + side[0] * (off * (1 - t * 0.6) + wave);
-        const cz = state.cart.z + back[1] * along + side[1] * (off * (1 - t * 0.6) + wave);
-        const cy = cartGroundY + 11.2 - t * 4.2 + Math.sin(phase * 3 + t * 9 + si) * 0.55;
-        const half = 0.45 * (1 - t) + 0.06;
-        const a = [cx - side[0] * half, cy, cz - side[1] * half];
-        const b = [cx + side[0] * half, cy, cz + side[1] * half];
-        if (prev) stream.quad(prev[0], prev[1], b, a, col, 0.22 * (1 - t) + 0.02);
-        prev = [a, b];
-      }
-    });
-    // Short sand trails kicked up behind the skids.
-    for (const sideOff of [-2.2, 2.2]) {
-      let prevT = null;
-      for (let i = 0; i <= 8; i++) {
-        const t = i / 8, along = 5 + t * 13;
-        const cx = state.cart.x + back[0] * along + side[0] * sideOff * (1 + t * 0.5);
-        const cz = state.cart.z + back[1] * along + side[1] * sideOff * (1 + t * 0.5);
-        const cy = groundHeight(cx, cz) + 0.8 + Math.sin(t * Math.PI) * 1.6;
-        const half = 0.5 + t * 1.5;
-        const a = [cx - side[0] * half, cy, cz - side[1] * half];
-        const b = [cx + side[0] * half, cy, cz + side[1] * half];
-        if (prevT) stream.quad(prevT[0], prevT[1], b, a, [0.92, 0.80, 0.58], 0.20 * (1 - t));
-        prevT = [a, b];
-      }
-    }
-    // Resonance: rings breathing around the current target, and around the
-    // cart while it carries a seed — the seed lights its destination.
-    if (!state.finished && state.taskIndex < OASES.length) {
-      const o = OASES[state.taskIndex];
-      const target = state.carrying ? o : GEODES[state.taskIndex];
-      const ty = groundHeight(target.x, target.z) + 1.3;
-      for (let k = 0; k < 3; k++) {
-        // Radii keep clear of the cairn ring at 21 m: no ring slicing
-        // through the little stone trees in the picking frame.
-        const r = 8 + k * 4 + Math.sin(phase * 1.8 - k * 0.9) * 1.1;
-        stream.ring(target.x, ty + k * 0.4, target.z, r, r + 1.4, o.glaze, 48, 0.55 - k * 0.15);
-      }
-      if (state.carrying) {
-        const r = 8.0 + Math.sin(phase * 2.2) * 1.1;
-        stream.ring(state.cart.x, cartGroundY + 0.95, state.cart.z, r, r + 1.1, o.glaze, 40, 0.38);
-      }
-    }
-  }
-  const streamMesh = renderer.upload(stream);
-  renderer.draw(streamMesh, mvp, cam.eye, 0.9);
-  renderer.dispose(streamMesh);
-  const actorMesh = renderer.upload(actors);
-  renderer.draw(actorMesh, mvp, cam.eye, 0.08);
-  renderer.dispose(actorMesh);
-  drawHud(w / renderScale, h / renderScale, SHOT);
-  if (!SHOT) requestAnimationFrame(frame);
-  else document.title = 'shot-ready';
-}
-
-if (renderer) { buildStatic(); resize(); }
-if (!renderer) {
-  // message already drawn above; nothing else can run
-} else if (SHOT) {
-  shotCamera = stageStoryboard(SHOT);
-  refreshBasins();
-  refreshGate();
-  frame(performance.now());
-} else {
-  say('順發光河床走 · 先去青色晶簇取雨種', 6);
+  updateWorld(dt);
+  renderer.render(state);
+  drawHud();
   requestAnimationFrame(frame);
 }
+requestAnimationFrame(frame);

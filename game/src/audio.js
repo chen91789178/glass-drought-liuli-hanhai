@@ -1,112 +1,128 @@
-// audio.js — WebAudio synthesised chimes/wind, no audio files.
-// Synthesised chimes and wind only — no audio files, no network.
-//
-// First-input hitch (real-GPU report, v6): creating/resuming the
-// AudioContext synchronously inside the first keydown handler cost a
-// single 100-117 ms frame, even after the wind-noise fill was chunked.
-// So the input path now does NO audio work at all: the first gesture
-// only arms a timer, and context creation, resume, noise fill and wind
-// start all happen ~700 ms later, off the input frame. Browsers keep
-// the document's user-activation after the gesture, so the delayed
-// context is allowed to run; if it still lands suspended, a resume is
-// retried asynchronously on later gestures (never inside a handler).
-let ctx = null;
-let initScheduled = false;
-let windStarted = false;
+// 《琉璃旱海》Glass Drought — synthesized sound, no audio files.
+// Wind is filtered noise that follows cart speed; bells mark collection and
+// delivery. The AudioContext is created lazily, about 700 ms after the first
+// input, so context startup never hitches a driving frame.
 
-function scheduleAudioInit() {
-  if (ctx || initScheduled) return;
-  initScheduled = true;
-  setTimeout(initAudio, 700);
-}
-function initAudio() {
-  initScheduled = false;
-  if (!ctx) {
-    try { ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch { return; }
+export class GameAudio {
+  constructor() {
+    this.ctx = null;
+    this.master = null;
+    this.windGain = null;
+    this.windFilter = null;
+    this.armed = false;
+    this.failed = false;
   }
-  if (ctx.state === 'suspended') ctx.resume().catch(() => {});
-  startWindSource(ctx);
-}
-function ensureCtx() {
-  // Never create a context synchronously from an event handler.
-  if (!ctx) { scheduleAudioInit(); return null; }
-  if (ctx.state === 'suspended') {
-    const c = ctx;
-    setTimeout(() => { if (c.state === 'suspended') c.resume().catch(() => {}); }, 0);
-    return null;
-  }
-  return ctx;
-}
-function tone(freq, start, duration, gain = 0.12) {
-  const audio = ensureCtx();
-  if (!audio) return;
-  // Two partials per note so chimes ring like struck glass, not a beep.
-  for (const [mult, level] of [[1, 1], [2.76, 0.35], [5.4, 0.12]]) {
-    const osc = audio.createOscillator();
-    const amp = audio.createGain();
-    osc.type = 'sine';
-    osc.frequency.value = freq * mult;
-    const t = audio.currentTime + start;
-    amp.gain.setValueAtTime(0, t);
-    amp.gain.linearRampToValueAtTime(gain * level, t + 0.015);
-    amp.gain.exponentialRampToValueAtTime(0.0001, t + duration);
-    osc.connect(amp).connect(audio.destination);
-    osc.start(t);
-    osc.stop(t + duration + 0.05);
-  }
-}
-export function chimePickup() { tone(660, 0, 0.25); tone(880, 0.08, 0.35); tone(1320, 0.16, 0.4, 0.07); }
-export function chimeDeliver() {
-  tone(523.25, 0, 0.45); tone(659.25, 0.12, 0.45);
-  tone(783.99, 0.24, 0.7, 0.14); tone(1046.5, 0.38, 0.9, 0.10);
-}
-export function chimeGate() { tone(392, 0, 0.6, 0.1); tone(587.33, 0.18, 0.8, 0.1); tone(784, 0.36, 1.0, 0.08); }
 
-// Canyon wind: looped filtered noise with a slow breathing LFO, armed by
-// the first key/pointer gesture (autoplay rules), started ~700 ms later
-// off the input frame, and kept very quiet.
-export function startWind() {
-  if (windStarted) return;
-  if (!ctx) { scheduleAudioInit(); return; }
-  if (ctx.state === 'suspended') ensureCtx(); // async resume retry
-}
-function startWindSource(audio) {
-  if (windStarted) return;
-  windStarted = true;
-  const len = audio.sampleRate * 3;
-  const buffer = audio.createBuffer(1, len, audio.sampleRate);
-  const data = buffer.getChannelData(0);
-  // Fill the noise buffer in small slices between frames so no single
-  // frame pays for 3 s of samples.
-  let last = 0, filled = 0;
-  const fillSlice = () => {
-    const end = Math.min(len, filled + 8192);
-    for (let i = filled; i < end; i++) {
-      // Pinkish noise: integrate white noise lightly so it hisses less.
-      last = last * 0.96 + (Math.random() * 2 - 1) * 0.04;
+  // Call on every input event; only the first one schedules creation.
+  arm() {
+    if (this.armed || this.ctx || this.failed) return;
+    this.armed = true;
+    setTimeout(() => this.create(), 700);
+  }
+
+  create() {
+    try {
+      const Ctor = window.AudioContext || window.webkitAudioContext;
+      if (!Ctor) {
+        this.failed = true;
+        return;
+      }
+      this.ctx = new Ctor();
+      this.master = this.ctx.createGain();
+      this.master.gain.value = 0.8;
+      this.master.connect(this.ctx.destination);
+      this.startWind();
+      if (this.ctx.state === 'suspended') this.ctx.resume();
+    } catch (err) {
+      this.failed = true;
+      this.ctx = null;
+    }
+  }
+
+  startWind() {
+    const ctx = this.ctx;
+    const seconds = 3;
+    const buffer = ctx.createBuffer(1, ctx.sampleRate * seconds, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    let last = 0;
+    for (let i = 0; i < data.length; i++) {
+      // Pinkish noise: white noise through a one-pole lowpass.
+      const white = Math.random() * 2 - 1;
+      last = last * 0.94 + white * 0.06;
       data[i] = last * 3.2;
     }
-    filled = end;
-    if (filled < len) { setTimeout(fillSlice, 0); return; }
-    const src = audio.createBufferSource();
-    src.buffer = buffer;
-    src.loop = true;
-    const filter = audio.createBiquadFilter();
-    filter.type = 'bandpass';
-    filter.frequency.value = 480;
-    filter.Q.value = 0.55;
-    const gain = audio.createGain();
-    // Fade in so the delayed start never pops.
-    gain.gain.setValueAtTime(0, audio.currentTime);
-    gain.gain.linearRampToValueAtTime(0.05, audio.currentTime + 1.5);
-    const lfo = audio.createOscillator();
-    lfo.frequency.value = 0.07;
-    const lfoGain = audio.createGain();
-    lfoGain.gain.value = 190;
-    lfo.connect(lfoGain).connect(filter.frequency);
-    src.connect(filter).connect(gain).connect(audio.destination);
-    src.start();
-    lfo.start();
-  };
-  setTimeout(fillSlice, 0);
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    source.loop = true;
+    this.windFilter = ctx.createBiquadFilter();
+    this.windFilter.type = 'bandpass';
+    this.windFilter.frequency.value = 420;
+    this.windFilter.Q.value = 0.55;
+    this.windGain = ctx.createGain();
+    this.windGain.gain.value = 0.0;
+    source.connect(this.windFilter);
+    this.windFilter.connect(this.windGain);
+    this.windGain.connect(this.master);
+    source.start();
+    // Slow fade-in so the desert arrives gently.
+    const now = ctx.currentTime;
+    this.windGain.gain.setValueAtTime(0.0, now);
+    this.windGain.gain.linearRampToValueAtTime(0.05, now + 1.5);
+  }
+
+  // speed01: 0 parked, 1 at full sail.
+  setWind(speed01) {
+    if (!this.ctx || !this.windGain) return;
+    const now = this.ctx.currentTime;
+    const gain = 0.04 + speed01 * 0.16;
+    const freq = 380 + speed01 * 640;
+    this.windGain.gain.setTargetAtTime(gain, now, 0.25);
+    this.windFilter.frequency.setTargetAtTime(freq, now, 0.3);
+  }
+
+  bell(baseFreq, notes, spacing = 0.14, volume = 0.22) {
+    if (!this.ctx) return;
+    const ctx = this.ctx;
+    notes.forEach((ratio, i) => {
+      const t0 = ctx.currentTime + i * spacing;
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.value = baseFreq * ratio;
+      const overtone = ctx.createOscillator();
+      overtone.type = 'sine';
+      overtone.frequency.value = baseFreq * ratio * 2.76;
+      const gain = ctx.createGain();
+      const overGain = ctx.createGain();
+      overGain.gain.value = 0.25;
+      gain.gain.setValueAtTime(0, t0);
+      gain.gain.linearRampToValueAtTime(volume, t0 + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0008, t0 + 1.9);
+      osc.connect(gain);
+      overtone.connect(overGain);
+      overGain.connect(gain);
+      gain.connect(this.master);
+      osc.start(t0);
+      overtone.start(t0);
+      osc.stop(t0 + 2.0);
+      overtone.stop(t0 + 2.0);
+    });
+  }
+
+  collect() {
+    this.bell(880, [1, 1.5], 0.11, 0.18);
+  }
+
+  deliver(step) {
+    // Each urn rings a higher step of the same pentatonic ladder.
+    const ladder = [523.25, 587.33, 659.25, 783.99, 880.0];
+    this.bell(ladder[Math.min(step, ladder.length - 1)], [1, 1.25, 1.5, 2], 0.16, 0.24);
+  }
+
+  gateOpen() {
+    this.bell(392, [1, 0.75, 1.5], 0.22, 0.16);
+  }
+
+  settle() {
+    this.bell(523.25, [1, 1.25, 1.5, 2, 2.5, 3], 0.2, 0.24);
+  }
 }

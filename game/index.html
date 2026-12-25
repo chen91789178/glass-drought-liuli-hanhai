@@ -3,17 +3,64 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>琉璃旱海 Glass Drought</title>
-<link rel="icon" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAl0lEQVR42mNgGAVDHfAtXfKfEv1M1LCcEkcwDXQIMlEr6MkNhaEZArh8S04oDL0QIORLUkNhaIUAsb4jJRSGTgiQGrfEqh8aIUBuKUeMvsEfApRWt4T0D+4QoNT3xJgzeEOAWr4nZN7gDAFq+x6fuSzYFJ6+lEQzH6sTCoGb5Wz/aRnk6OYPvjSg3vmLkZYW0tr8UUAyAAANmEAVoED45gAAAABJRU5ErkJggg==">
+<title>《琉璃旱海》Glass Drought</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg viewBox='0 0 32 32'%3E%3Cpath d='M16 2 L26 26 L6 26 Z' fill='%2314b8a6'/%3E%3C/svg%3E">
 <style>
-  html, body { margin: 0; height: 100%; overflow: hidden; background: #6fa8d8; }
-  canvas { position: fixed; inset: 0; display: block; }
-  #hud { touch-action: none; cursor: grab; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #9fc6dd;
+    font-family: "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", sans-serif;
+  }
+  #stage {
+    position: fixed;
+    inset: 0;
+  }
+  canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+  #hud {
+    pointer-events: none;
+  }
+  #fallback {
+    position: absolute;
+    inset: 0;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    color: #12303a;
+    background: linear-gradient(#bfe0ef, #f3ddba);
+    text-align: center;
+    padding: 24px;
+    box-sizing: border-box;
+  }
 </style>
 </head>
 <body>
-<canvas id="gl" aria-label="琉璃旱海：駕帆馱車穿越玻璃峽谷，把雨種送到五座瓮地"></canvas>
-<canvas id="hud"></canvas>
+<div id="stage">
+  <canvas id="gl"></canvas>
+  <canvas id="hud"></canvas>
+  <div id="fallback">
+    <div>
+      <h1>《琉璃旱海》</h1>
+      <p>此瀏覽器不支援 WebGL2，無法啟程。請改用新版 Chrome / Edge / Safari 開啟。</p>
+    </div>
+  </div>
+</div>
+<script>
+  window.addEventListener('error', function (event) {
+    if (String(event.message || '').indexOf('WebGL2') !== -1) {
+      document.getElementById('fallback').style.display = 'flex';
+    }
+  });
+</script>
 <script type="module" src="./src/main.js"></script>
 </body>
 </html>

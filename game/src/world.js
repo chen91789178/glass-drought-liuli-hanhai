@@ -1,13 +1,13 @@
-// world.js — world data and terrain (Atlas places, RiverRoad, height field).
-// 《琉璃旱海》Glass Drought — world data and terrain.
-// One finite glass canyon, about 2 km across. A glowing dry riverbed (RiverRoad)
-// threads five urn basins (Oasis); crystal clusters (Geode) grow the rain seeds.
-// Everything is derived from one fixed seed, so every run builds the same world.
+// 《琉璃旱海》Glass Drought — world data, terrain height field and route.
+// Deterministic: every random choice flows from one seeded generator, so the
+// canyon, crystal clusters and scatter are identical on every run.
 
-export const WORLD_SEED = 20261224;
+export const SEED = 20261224;
+export const WORLD_HALF = 1024; // metres; the playable square is 2048 x 2048
 
-// mulberry32: tiny deterministic PRNG, the only source of randomness in the game.
-export function makeRng(seed) {
+// Small fast deterministic generator (mulberry32). One stream per purpose so
+// adding scatter later never reshuffles the landmarks.
+export function rng(seed) {
   let a = seed >>> 0;
   return function next() {
     a = (a + 0x6d2b79f5) >>> 0;
@@ -18,201 +18,328 @@ export function makeRng(seed) {
   };
 }
 
-// Value noise over a seeded permutation lattice; smooth, no spikes.
-const perm = new Uint8Array(512);
-{
-  const rng = makeRng(WORLD_SEED);
-  const p = [...Array(256).keys()];
-  for (let i = 255; i > 0; i--) {
-    const j = Math.floor(rng() * (i + 1));
-    [p[i], p[j]] = [p[j], p[i]];
-  }
-  for (let i = 0; i < 512; i++) perm[i] = p[i & 255];
-}
-function lattice(ix, iz) {
-  return perm[(perm[ix & 255] + iz) & 255] / 255;
-}
-export function valueNoise(x, z) {
-  const ix = Math.floor(x), iz = Math.floor(z);
-  const fx = x - ix, fz = z - iz;
-  const sx = fx * fx * (3 - 2 * fx), sz = fz * fz * (3 - 2 * fz);
-  const a = lattice(ix, iz), b = lattice(ix + 1, iz);
-  const c = lattice(ix, iz + 1), d = lattice(ix + 1, iz + 1);
-  return a + (b - a) * sx + (c - a) * sz + (a - b - c + d) * sx * sz;
-}
-export function fbm(x, z) {
-  return valueNoise(x, z) * 0.6 + valueNoise(x * 2.1 + 7, z * 2.1 + 3) * 0.28
-    + valueNoise(x * 4.3 + 13, z * 4.3 + 9) * 0.12;
+export function clamp(v, lo, hi) {
+  return v < lo ? lo : v > hi ? hi : v;
 }
 
-// ---- Places ---------------------------------------------------------------
-// Coordinates: +X east, +Z north, +Y up, metres. World spans [-128, 1920]^2.
-export const START = { x: 120, z: 80, heading: 0 }; // 起棧, facing east
+export function lerp(a, b, t) {
+  return a + (b - a) * t;
+}
 
-// The five urn basins in task order. `glaze` is the colour the basin returns to;
-// before that it sits bone-white and dry. 青瓮 keeps 30% of its glaze at the start.
-export const OASES = [
-  { id: 'qing', name: '青瓮', x: 860, z: 140, y: 22, radius: 92, glaze: [0.08, 0.72, 0.65], css: '#14B8A6', startGlaze: 0.3 },
-  { id: 'chi', name: '赤峽', x: 500, z: 760, y: 36, radius: 54, glaze: [0.68, 0.05, 0.10], css: '#d6455d', startGlaze: 0 },
-  { id: 'amber', name: '琥珀瓮', x: 1280, z: 620, y: 30, radius: 82, glaze: [0.75, 0.26, 0.02], css: '#e0892e', startGlaze: 0 },
-  { id: 'violet', name: '紫晶埠', x: 1040, z: 1180, y: 84, radius: 72, glaze: [0.42, 0.34, 0.96], css: '#7C6CFF', startGlaze: 0 },
-  { id: 'moon', name: '月白瓮', x: 1680, z: 280, y: 12, radius: 122, glaze: [0.60, 0.75, 0.92], css: '#9FC3E8', startGlaze: 0 } // cold pearl-blue moon glaze, saturated not just bright: warm white merged with sand,
+export function smoothstep(a, b, v) {
+  const t = clamp((v - a) / (b - a), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+export function dist2(ax, az, bx, bz) {
+  const dx = ax - bx;
+  const dz = az - bz;
+  return dx * dx + dz * dz;
+}
+
+// ---------------------------------------------------------------------------
+// The five urn lands, in delivery order. Each starts dry white; delivering a
+// rain seed restores its glaze colour, lights its crystal pillars and joins
+// its stretch of riverbed to the glowing network.
+// ---------------------------------------------------------------------------
+export const URNS = [
+  { id: 'qing', name: '青瓮', x: -560, z: 460, radius: 150, color: [0.05, 0.72, 0.62], css: '#14b8a6' },
+  { id: 'chi', name: '赤峡', x: 620, z: 320, radius: 135, color: [0.88, 0.16, 0.28], css: '#e11d48' },
+  { id: 'hu', name: '琥珀', x: 190, z: -40, radius: 125, color: [0.96, 0.62, 0.08], css: '#f59e0b' },
+  { id: 'zi', name: '紫晶埠', x: -60, z: -560, radius: 140, color: [0.48, 0.24, 0.92], css: '#7c3aed' },
+  { id: 'yue', name: '月白', x: -730, z: -400, radius: 130, color: [0.58, 0.77, 0.99], css: '#93c5fd' },
 ];
 
-// Crystal clusters where rain seeds are picked, one per basin, same order.
-export const GEODES = [
-  { oasis: 'qing', x: 560, z: -40, y: 40, css: '#14a892' },
-  { oasis: 'chi', x: 640, z: 700, y: 48, css: '#d6455d' },
-  { oasis: 'amber', x: 1180, z: 360, y: 44, css: '#e0892e' },
-  { oasis: 'violet', x: 900, z: 1040, y: 96, css: '#6e5bff' },
-  { oasis: 'moon', x: 1500, z: 120, y: 28, css: '#9FC3E8' },
+// Crystal clusters hold the rain seeds. One cluster serves each urn, placed a
+// short drive before it along the route so the loop reads: collect, deliver.
+export const CLUSTERS = [
+  { urn: 0, x: -800, z: 640, color: [0.10, 0.85, 0.75] },
+  { urn: 1, x: 330, z: 520, color: [0.95, 0.25, 0.35] },
+  { urn: 2, x: 470, z: 60, color: [1.00, 0.72, 0.20] },
+  { urn: 3, x: 240, z: -420, color: [0.55, 0.35, 1.00] },
+  { urn: 4, x: -430, z: -640, color: [0.70, 0.85, 1.00] },
 ];
 
-// The one glass gate: it sinks into the ground once 青瓮 wakes.
-export const GATE = { x: 930, z: 220, width: 36, height: 15, heading: 0.72 };
-
-// ---- RiverRoad: the glowing dry riverbed ----------------------------------
-// Control points of the main road and its two branches (赤峽, 月白).
-export const RIVER_MAIN = [
-  [120, 80], [280, 60], [460, 40], [640, 90], [820, 150], [980, 260],
-  [1120, 420], [1260, 580], [1320, 760], [1180, 960], [1060, 1140],
+// The glowing riverbed: a Catmull-Rom spline through the start camp, every
+// cluster and every urn. Driving it is the main route; the dunes either side
+// are open country.
+const ROUTE_POINTS = [
+  [-880, 760],
+  [-800, 640], // 青 cluster
+  [-680, 540],
+  [-560, 460], // 青瓮
+  [-300, 430],
+  [40, 470],
+  [330, 520], // 赤 cluster
+  [500, 430],
+  [620, 320], // 赤峡
+  [590, 150],
+  [470, 60], // 琥珀 cluster
+  [320, -10],
+  [190, -40], // 琥珀
+  [210, -240],
+  [240, -420], // 紫 cluster
+  [90, -520],
+  [-60, -560], // 紫晶埠
+  [-260, -620],
+  [-430, -640], // 月白 cluster
+  [-600, -540],
+  [-730, -400], // 月白
 ];
-export const RIVER_CHI = [[980, 260], [760, 420], [600, 600], [500, 760]];
-export const RIVER_MOON = [[980, 260], [1200, 240], [1460, 250], [1660, 280]];
 
-// Catmull-Rom through the control points, sampled about every `step` metres.
-export function sampleSpline(points, step = 14) {
-  const pts = [points[0], ...points, points[points.length - 1]];
-  const out = [];
-  for (let i = 1; i < pts.length - 2; i++) {
-    const [p0, p1, p2, p3] = [pts[i - 1], pts[i], pts[i + 1], pts[i + 2]];
-    const segLen = Math.hypot(p2[0] - p1[0], p2[1] - p1[1]);
-    const n = Math.max(2, Math.round(segLen / step));
-    for (let k = 0; k < n; k++) {
-      const t = k / n, t2 = t * t, t3 = t2 * t;
-      const cr = (a, b, c, d) => 0.5 * ((2 * b) + (-a + c) * t
-        + (2 * a - 5 * b + 4 * c - d) * t2 + (-a + 3 * b - 3 * c + d) * t3);
-      out.push([cr(p0[0], p1[0], p2[0], p3[0]), cr(p0[1], p1[1], p2[1], p3[1])]);
+function catmullRom(p0, p1, p2, p3, t) {
+  const t2 = t * t;
+  const t3 = t2 * t;
+  return [
+    0.5 * (2 * p1[0] + (-p0[0] + p2[0]) * t + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2 + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3),
+    0.5 * (2 * p1[1] + (-p0[1] + p2[1]) * t + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2 + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3),
+  ];
+}
+
+// Dense samples along the route with cumulative length and a 0..1 parameter.
+// The parameter is baked into the terrain so the shader can light the
+// riverbed stretch by stretch as urns awaken.
+export const ROUTE = (() => {
+  const pts = [];
+  const n = ROUTE_POINTS.length;
+  for (let i = 0; i < n - 1; i++) {
+    const p0 = ROUTE_POINTS[Math.max(0, i - 1)];
+    const p1 = ROUTE_POINTS[i];
+    const p2 = ROUTE_POINTS[i + 1];
+    const p3 = ROUTE_POINTS[Math.min(n - 1, i + 2)];
+    const steps = 26;
+    for (let s = 0; s < steps; s++) {
+      const [x, z] = catmullRom(p0, p1, p2, p3, s / steps);
+      pts.push({ x, z, len: 0, t: 0 });
     }
   }
-  out.push(points[points.length - 1]);
-  return out;
+  const last = ROUTE_POINTS[n - 1];
+  pts.push({ x: last[0], z: last[1], len: 0, t: 1 });
+  let total = 0;
+  for (let i = 1; i < pts.length; i++) {
+    total += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].z - pts[i - 1].z);
+    pts[i].len = total;
+  }
+  for (const p of pts) p.t = total > 0 ? p.len / total : 0;
+  return { points: pts, totalLength: total };
+})();
+
+// Coarse grid over route samples so height queries stay cheap.
+const GRID_CELL = 128;
+const routeGrid = new Map();
+for (let i = 0; i < ROUTE.points.length; i++) {
+  const p = ROUTE.points[i];
+  const key = Math.floor(p.x / GRID_CELL) + ':' + Math.floor(p.z / GRID_CELL);
+  if (!routeGrid.has(key)) routeGrid.set(key, []);
+  routeGrid.get(key).push(i);
 }
 
-export const RIVER_SAMPLES = [
-  ...sampleSpline(RIVER_MAIN), ...sampleSpline(RIVER_CHI), ...sampleSpline(RIVER_MOON),
-];
-
-// River samples bucketed into 128 m cells so the 4 m height grid (513x513)
-// builds fast: search cell rings outward until no unexplored cell can win.
-const RIVER_CELL = 128;
-const riverBuckets = new Map();
-for (const [rx, rz] of RIVER_SAMPLES) {
-  const key = (Math.floor(rx / RIVER_CELL) + 4) * 64 + Math.floor(rz / RIVER_CELL) + 4;
-  if (!riverBuckets.has(key)) riverBuckets.set(key, []);
-  riverBuckets.get(key).push([rx, rz]);
-}
-export function distanceToRiver(x, z) {
-  const cx = Math.floor(x / RIVER_CELL), cz = Math.floor(z / RIVER_CELL);
-  let best = Infinity;
-  for (let ring = 0; ring < 24; ring++) {
-    for (let ix = cx - ring; ix <= cx + ring; ix++) {
-      for (let iz = cz - ring; iz <= cz + ring; iz++) {
-        if (ring > 0 && Math.abs(ix - cx) < ring && Math.abs(iz - cz) < ring) continue;
-        const bucket = riverBuckets.get((ix + 4) * 64 + iz + 4);
-        if (!bucket) continue;
-        for (const [rx, rz] of bucket) {
-          const dx = x - rx, dz = z - rz;
-          const d = dx * dx + dz * dz;
-          if (d < best) best = d;
+export function nearestRoute(x, z) {
+  let best = null;
+  let bestD = Infinity;
+  const cx = Math.floor(x / GRID_CELL);
+  const cz = Math.floor(z / GRID_CELL);
+  for (let ring = 0; ring <= 3 && bestD === Infinity; ring++) {
+    for (let gx = cx - ring; gx <= cx + ring; gx++) {
+      for (let gz = cz - ring; gz <= cz + ring; gz++) {
+        if (ring > 0 && Math.abs(gx - cx) < ring && Math.abs(gz - cz) < ring) continue;
+        const cell = routeGrid.get(gx + ':' + gz);
+        if (!cell) continue;
+        for (const i of cell) {
+          const p = ROUTE.points[i];
+          const d = dist2(x, z, p.x, p.z);
+          if (d < bestD) {
+            bestD = d;
+            best = p;
+          }
         }
       }
     }
-    if (best <= (ring * RIVER_CELL) ** 2) break;
+    // One extra ring past the first hit keeps the answer honest near cells.
+    if (best && ring >= 1) break;
   }
-  return Math.sqrt(best);
-}
-
-// ---- Height field ----------------------------------------------------------
-// Order matters (anti-spike): smooth noise base, hand-placed flat pads for the
-// start / basins / geodes, then the riverbed is carved last so the road is
-// always drivable, and canyon walls rise away from the road.
-const PADS = [
-  { x: START.x, z: START.z, y: 64, r: 74 },
-  ...OASES.map((o) => ({ x: o.x, z: o.z, y: o.y, r: o.radius * 1.15 })),
-  ...GEODES.map((g) => ({ x: g.x, z: g.z, y: g.y, r: 34 })),
-  { x: 1760, z: -40, y: 130, r: 60 }, // 拍照台, the panorama shelf
-  { x: 980, z: 260, y: 24, r: 70 },   // the crossroads below the gate
-];
-
-const smoothstep = (a, b, t) => {
-  const s = Math.min(1, Math.max(0, (t - a) / (b - a)));
-  return s * s * (3 - 2 * s);
-};
-
-export function terrainHeight(x, z) {
-  // Gentle clay plain.
-  let h = 30 + fbm(x / 340, z / 340) * 34 + fbm(x / 90 + 31, z / 90 + 17) * 7;
-  // Canyon walls: the further from the riverbed, the higher the glass cliffs.
-  const dRiver = distanceToRiver(x, z);
-  const wall = smoothstep(55, 300, dRiver);
-  h += wall * (46 + fbm(x / 210 + 53, z / 210 + 41) * 62);
-  // World rim: a glass wall closes the finite world. Its line and height
-  // wobble with low-frequency noise so no side reads as a straight wall
-  // (the north rim especially showed a ruler edge in the panorama).
-  // Superellipse distance (4th-power norm) rounds the four corners into
-  // canyon bays instead of 90-degree wall junctions; noise wobbles the line.
-  const rdx = (x - 896) / 1024, rdz = (z - 896) / 1024;
-  const rimDist = (rdx ** 4 + rdz ** 4) ** 0.25
-    + (fbm(x / 300 + 17, z / 300 + 43) - 0.5) * 0.085;
-  const rim = smoothstep(0.845, 1.0, rimDist);
-  h += rim * (104 + fbm(x / 240 + 61, z / 240 + 29) * 58);
-  // Flat pads for every named place, blended at their rims.
-  for (const pad of PADS) {
-    const dx = x - pad.x, dz = z - pad.z;
-    const reach = pad.r * 1.7;
-    if (dx * dx + dz * dz < reach * reach) {
-      const t = smoothstep(reach, pad.r * 0.72, Math.sqrt(dx * dx + dz * dz));
-      h = h * (1 - t) + pad.y * t;
+  if (!best) {
+    for (const p of ROUTE.points) {
+      const d = dist2(x, z, p.x, p.z);
+      if (d < bestD) {
+        bestD = d;
+        best = p;
+      }
     }
   }
-  // Carve the riverbed last: a smooth trough the cart can always follow.
-  if (dRiver < 90) {
-    const t = smoothstep(90, 10, dRiver);
-    // Road height eases between the pads it connects; approximate with a
-    // lowered blend of the surrounding height so it never cliffs.
-    const roadY = h - 9 * smoothstep(46, 8, dRiver);
-    h = h * (1 - t * 0.55) + roadY * (t * 0.55);
+  return { x: best.x, z: best.z, t: best.t, len: best.len, dist: Math.sqrt(bestD) };
+}
+
+// Route parameter at each urn, used for the glow frontier and task distances.
+export const URN_ROUTE_T = URNS.map((u) => nearestRoute(u.x, u.z).t);
+export const CLUSTER_ROUTE_T = CLUSTERS.map((c) => nearestRoute(c.x, c.z).t);
+
+// The glass gate stands on the route just past 青瓮. It sinks into the sand
+// once the first seed is delivered, opening the canyon east.
+export const GATE = (() => {
+  const target = URN_ROUTE_T[0] + 0.035;
+  let best = ROUTE.points[0];
+  for (const p of ROUTE.points) {
+    if (Math.abs(p.t - target) < Math.abs(best.t - target)) best = p;
+  }
+  const idx = ROUTE.points.indexOf(best);
+  const next = ROUTE.points[Math.min(ROUTE.points.length - 1, idx + 4)];
+  return { x: best.x, z: best.z, t: best.t, heading: Math.atan2(next.x - best.x, next.z - best.z) };
+})();
+
+// ---------------------------------------------------------------------------
+// Height field. Layered analytic dunes, raised canyon rims at the bounds,
+// flattened riverbed along the route and shallow basins at the urns.
+// ---------------------------------------------------------------------------
+function duneHeight(x, z) {
+  let h = 0;
+  h += Math.sin(x * 0.0042 + 1.7) * Math.cos(z * 0.0036 - 0.6) * 38;
+  h += Math.sin(x * 0.011 + z * 0.006) * 16;
+  h += Math.cos(z * 0.013 - x * 0.004) * 12;
+  h += Math.sin((x + z) * 0.021) * 3.2;
+  h += Math.sin(x * 0.045) * Math.cos(z * 0.038) * 1.1;
+  return h;
+}
+
+function rimHeight(x, z) {
+  const edge = Math.max(Math.abs(x), Math.abs(z));
+  const rim = smoothstep(760, 1024, edge);
+  const ridge = 0.75 + 0.25 * Math.sin(Math.atan2(z, x) * 7 + 2.1);
+  return rim * rim * 150 * ridge;
+}
+
+// A long red ridge across the north keeps the horizon interesting and gives
+// shot 4 its warm far wall.
+function northRidge(x, z) {
+  const band = Math.exp(-Math.pow((z - 880) / 190, 2));
+  return band * (46 + 18 * Math.sin(x * 0.004 + 0.8));
+}
+
+export function baseHeight(x, z) {
+  return duneHeight(x, z) + rimHeight(x, z) + northRidge(x, z);
+}
+
+export function heightAt(x, z) {
+  let h = baseHeight(x, z);
+
+  // Flatten toward the riverbed so the route drives like a road.
+  const near = nearestRoute(x, z);
+  const roadHalf = 17;
+  if (near.dist < roadHalf + 46) {
+    const roadH = baseHeight(near.x, near.z) * 0.55 - 2;
+    const k = 1 - smoothstep(roadHalf, roadHalf + 46, near.dist);
+    h = lerp(h, roadH, k * 0.92);
+  }
+
+  // Urn basins: shallow glazed bowls, rim slightly raised.
+  for (const u of URNS) {
+    const d = Math.hypot(x - u.x, z - u.z);
+    if (d < u.radius + 70) {
+      const bowl = baseHeight(u.x, u.z) * 0.35 - 6;
+      const k = 1 - smoothstep(u.radius * 0.72, u.radius + 70, d);
+      h = lerp(h, bowl, k * 0.95);
+      const lip = Math.exp(-Math.pow((d - u.radius) / 16, 2)) * 3.2;
+      h += lip * (1 - k * 0.4);
+    }
+  }
+
+  // Cluster pads sit in small clearings.
+  for (const c of CLUSTERS) {
+    const d = Math.hypot(x - c.x, z - c.z);
+    if (d < 78) {
+      const pad = baseHeight(c.x, c.z) * 0.5 - 2;
+      const k = 1 - smoothstep(30, 78, d);
+      h = lerp(h, pad, k * 0.9);
+    }
   }
   return h;
 }
 
-// Cached grid so rendering and driving share exactly the same ground.
-// 4 m grid (513x513) as the original brief specified: finer canyon facets
-// than v1/v2's 8 m, paid for with compute, not file size.
-export const GRID = { min: -128, max: 1920, step: 4 };
-GRID.n = Math.round((GRID.max - GRID.min) / GRID.step) + 1;
-const heightCache = new Float32Array(GRID.n * GRID.n);
-let heightReady = false;
-export function buildHeightGrid() {
-  if (heightReady) return heightCache;
-  for (let iz = 0; iz < GRID.n; iz++) {
-    for (let ix = 0; ix < GRID.n; ix++) {
-      heightCache[iz * GRID.n + ix] = terrainHeight(
-        GRID.min + ix * GRID.step, GRID.min + iz * GRID.step);
-    }
-  }
-  heightReady = true;
-  return heightCache;
+export function slopeAt(x, z) {
+  const e = 6;
+  const dx = heightAt(x + e, z) - heightAt(x - e, z);
+  const dz = heightAt(x, z + e) - heightAt(x, z - e);
+  return Math.hypot(dx, dz) / (2 * e);
 }
 
-export function groundHeight(x, z) {
-  buildHeightGrid();
-  const fx = Math.min(GRID.n - 1.001, Math.max(0, (x - GRID.min) / GRID.step));
-  const fz = Math.min(GRID.n - 1.001, Math.max(0, (z - GRID.min) / GRID.step));
-  const ix = Math.floor(fx), iz = Math.floor(fz);
-  const tx = fx - ix, tz = fz - iz;
-  const at = (a, b) => heightCache[b * GRID.n + a];
-  return at(ix, iz) * (1 - tx) * (1 - tz) + at(ix + 1, iz) * tx * (1 - tz)
-    + at(ix, iz + 1) * (1 - tx) * tz + at(ix + 1, iz + 1) * tx * tz;
+// ---------------------------------------------------------------------------
+// Crystal placements: five seed clusters plus scattered glass shards across
+// the dunes. Returned as plain data; the renderer instances them.
+// ---------------------------------------------------------------------------
+export function buildCrystals() {
+  const rand = rng(SEED ^ 0x9e3779b9);
+  const out = [];
+  CLUSTERS.forEach((c, ci) => {
+    const count = 13;
+    for (let i = 0; i < count; i++) {
+      const ring = i === 0 ? 0 : 9 + rand() * 26;
+      const ang = rand() * Math.PI * 2;
+      const x = c.x + Math.cos(ang) * ring;
+      const z = c.z + Math.sin(ang) * ring;
+      const scale = i === 0 ? 21 + rand() * 5 : 5.0 + rand() * 10.5;
+      out.push({
+        x, z, y: heightAt(x, z) - scale * 0.22,
+        scale, rot: rand() * Math.PI * 2, tilt: (rand() - 0.5) * 0.24,
+        color: c.color, cluster: ci, hero: i === 0,
+      });
+    }
+  });
+  // Urn pillars: a ring of tall crystals that light up on delivery.
+  URNS.forEach((u, ui) => {
+    const count = 9;
+    for (let i = 0; i < count; i++) {
+      const ang = (i / count) * Math.PI * 2 + ui * 0.7;
+      const r = u.radius * 0.62;
+      const x = u.x + Math.cos(ang) * r;
+      const z = u.z + Math.sin(ang) * r;
+      const scale = 7 + rand() * 6;
+      out.push({
+        x, z, y: heightAt(x, z) - scale * 0.2,
+        scale, rot: rand() * Math.PI * 2, tilt: (rand() - 0.5) * 0.16,
+        color: u.color, cluster: -1, urn: ui, hero: false,
+      });
+    }
+  });
+  // Scattered shards, kept off the riverbed.
+  let placed = 0;
+  let guard = 0;
+  while (placed < 240 && guard++ < 4000) {
+    const x = (rand() * 2 - 1) * 940;
+    const z = (rand() * 2 - 1) * 940;
+    if (nearestRoute(x, z).dist < 17) continue;
+    let inBasin = false;
+    for (const u of URNS) {
+      if (dist2(x, z, u.x, u.z) < u.radius * u.radius) { inBasin = true; break; }
+    }
+    if (inBasin) continue;
+    const scale = 1.8 + rand() * 5.2;
+    out.push({
+      x, z, y: heightAt(x, z) - scale * 0.3,
+      scale, rot: rand() * Math.PI * 2, tilt: (rand() - 0.5) * 0.5,
+      color: [0.62, 0.88, 0.95], cluster: -2, hero: false,
+    });
+    placed++;
+  }
+  return out;
 }
+
+// Dry shrubs and marker stones for scale in the empty sand.
+export function buildProps() {
+  const rand = rng(SEED ^ 0x51ed27);
+  const out = [];
+  let guard = 0;
+  while (out.length < 190 && guard++ < 3000) {
+    const x = (rand() * 2 - 1) * 930;
+    const z = (rand() * 2 - 1) * 930;
+    if (nearestRoute(x, z).dist < 24) continue;
+    out.push({
+      x, z, y: heightAt(x, z),
+      scale: 1.4 + rand() * 2.2,
+      rot: rand() * Math.PI * 2,
+      kind: rand() < 0.72 ? 'shrub' : 'stone',
+    });
+  }
+  return out;
+}
+
+export const START = { x: -880, z: 760, heading: Math.atan2(-800 + 880, 640 - 760) };
