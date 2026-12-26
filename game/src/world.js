@@ -198,7 +198,26 @@ function duneHeight(x, z) {
   h += Math.cos(z * 0.013 - x * 0.004) * 12;
   h += Math.sin((x + z) * 0.021) * 3.2;
   h += Math.sin(x * 0.045) * Math.cos(z * 0.038) * 1.1;
+  // Ridged crests so the dunes cut sharp silhouettes against the sky
+  // instead of reading as smooth pillows.
+  h += (1 - Math.abs(Math.sin(x * 0.0075 + z * 0.0052 + 1.3))) * 17;
+  h += (1 - Math.abs(Math.sin(z * 0.0091 - x * 0.0038))) * 11;
   return h;
+}
+
+// Canyon walls: the land rears up into terraced mesas a short way from the
+// riverbed, so driving the route feels like threading a glass canyon.
+// Terracing (quantised bands) gives the cliffs their strata steps.
+function canyonWall(x, z, routeDist) {
+  const k = smoothstep(58, 205, routeDist);
+  if (k <= 0) return 0;
+  const swell = 0.72
+    + 0.28 * Math.sin(x * 0.0031 + 2.0) * Math.cos(z * 0.0027 - 0.9)
+    + 0.18 * Math.sin((x - z) * 0.0062);
+  let wall = k * k * 118 * swell;
+  const terrace = Math.floor(wall / 16) * 16 + smoothstep(0.72, 1.0, (wall % 16) / 16) * 16;
+  wall = lerp(wall, terrace, 0.38);
+  return wall;
 }
 
 function rimHeight(x, z) {
@@ -230,6 +249,10 @@ export function heightAt(x, z) {
     const k = 1 - smoothstep(roadHalf, roadHalf + 46, near.dist);
     h = lerp(h, roadH, k * 0.92);
   }
+
+  // Terraced canyon walls rise either side of the riverbed corridor.
+  // Urn basins and cluster pads below carve their clearings back out.
+  h += canyonWall(x, z, near.dist);
 
   // Urn basins: shallow glazed bowls, rim slightly raised.
   for (const u of URNS) {
@@ -270,13 +293,13 @@ export function buildCrystals() {
   const rand = rng(SEED ^ 0x9e3779b9);
   const out = [];
   CLUSTERS.forEach((c, ci) => {
-    const count = 13;
+    const count = 21;
     for (let i = 0; i < count; i++) {
-      const ring = i === 0 ? 0 : 9 + rand() * 26;
+      const ring = i === 0 ? 0 : 10 + rand() * 34;
       const ang = rand() * Math.PI * 2;
       const x = c.x + Math.cos(ang) * ring;
       const z = c.z + Math.sin(ang) * ring;
-      const scale = i === 0 ? 21 + rand() * 5 : 5.0 + rand() * 10.5;
+      const scale = i === 0 ? 30 + rand() * 6 : 7.0 + rand() * 14.5;
       out.push({
         x, z, y: heightAt(x, z) - scale * 0.22,
         scale, rot: rand() * Math.PI * 2, tilt: (rand() - 0.5) * 0.24,
@@ -286,13 +309,13 @@ export function buildCrystals() {
   });
   // Urn pillars: a ring of tall crystals that light up on delivery.
   URNS.forEach((u, ui) => {
-    const count = 9;
+    const count = 13;
     for (let i = 0; i < count; i++) {
       const ang = (i / count) * Math.PI * 2 + ui * 0.7;
       const r = u.radius * 0.62;
       const x = u.x + Math.cos(ang) * r;
       const z = u.z + Math.sin(ang) * r;
-      const scale = 7 + rand() * 6;
+      const scale = 11 + rand() * 9;
       out.push({
         x, z, y: heightAt(x, z) - scale * 0.2,
         scale, rot: rand() * Math.PI * 2, tilt: (rand() - 0.5) * 0.16,
@@ -300,23 +323,42 @@ export function buildCrystals() {
       });
     }
   });
-  // Scattered shards, kept off the riverbed.
+  // Scattered shards, kept off the riverbed. Half of them line the canyon
+  // corridor so the drive always has glass glinting at the roadside; the
+  // rest stud the mesas. Colours cycle through the five glaze tints.
+  const shardPalette = [
+    [0.10, 0.85, 0.75], [0.95, 0.30, 0.38], [1.00, 0.72, 0.20],
+    [0.58, 0.38, 1.00], [0.45, 0.80, 1.00], [0.62, 0.92, 0.95],
+  ];
   let placed = 0;
   let guard = 0;
-  while (placed < 240 && guard++ < 4000) {
-    const x = (rand() * 2 - 1) * 940;
-    const z = (rand() * 2 - 1) * 940;
-    if (nearestRoute(x, z).dist < 17) continue;
+  while (placed < 760 && guard++ < 9000) {
+    let x;
+    let z;
+    if (placed % 2 === 0) {
+      const p = ROUTE.points[Math.floor(rand() * ROUTE.points.length)];
+      const side = rand() < 0.5 ? -1 : 1;
+      const off = 24 + rand() * 110;
+      const ang = rand() * Math.PI * 2;
+      x = p.x + Math.cos(ang) * off * side;
+      z = p.z + Math.sin(ang) * off;
+    } else {
+      x = (rand() * 2 - 1) * 940;
+      z = (rand() * 2 - 1) * 940;
+    }
+    if (Math.abs(x) > 970 || Math.abs(z) > 970) continue;
+    if (nearestRoute(x, z).dist < 19) continue;
     let inBasin = false;
     for (const u of URNS) {
-      if (dist2(x, z, u.x, u.z) < u.radius * u.radius) { inBasin = true; break; }
+      if (dist2(x, z, u.x, u.z) < u.radius * u.radius * 0.8) { inBasin = true; break; }
     }
     if (inBasin) continue;
-    const scale = 1.8 + rand() * 5.2;
+    const scale = 2.6 + rand() * 7.5;
     out.push({
       x, z, y: heightAt(x, z) - scale * 0.3,
       scale, rot: rand() * Math.PI * 2, tilt: (rand() - 0.5) * 0.5,
-      color: [0.62, 0.88, 0.95], cluster: -2, hero: false,
+      color: shardPalette[Math.floor(rand() * shardPalette.length)],
+      cluster: -2, hero: false,
     });
     placed++;
   }
@@ -328,13 +370,13 @@ export function buildProps() {
   const rand = rng(SEED ^ 0x51ed27);
   const out = [];
   let guard = 0;
-  while (out.length < 190 && guard++ < 3000) {
+  while (out.length < 320 && guard++ < 5000) {
     const x = (rand() * 2 - 1) * 930;
     const z = (rand() * 2 - 1) * 930;
     if (nearestRoute(x, z).dist < 24) continue;
     out.push({
       x, z, y: heightAt(x, z),
-      scale: 1.4 + rand() * 2.2,
+      scale: 1.9 + rand() * 3.0,
       rot: rand() * Math.PI * 2,
       kind: rand() < 0.72 ? 'shrub' : 'stone',
     });

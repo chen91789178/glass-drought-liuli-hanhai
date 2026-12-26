@@ -136,13 +136,29 @@ out vec4 fragColor;
 uniform vec3 uCamDir;
 void main() {
   float h = clamp(vUv.y, 0.0, 1.0);
-  vec3 horizon = vec3(0.86, 0.93, 0.97);
-  vec3 zenith = vec3(0.20, 0.48, 0.72);
-  vec3 col = mix(horizon, zenith, pow(h, 0.72));
-  // Soft sun glow high to the east, kept gentle so the sand stays the hero.
-  vec2 sun = vec2(0.78, 0.86);
-  float d = distance(vUv * vec2(2.4, 1.0), sun * vec2(2.4, 1.0));
-  col += vec3(1.0, 0.85, 0.55) * exp(-d * d * 9.0) * 0.35;
+  // Dusk over the drought sea: indigo zenith, teal mid-sky, a molten
+  // orange band at the horizon. The drama is the point — flat noon blue
+  // made the canyon read as empty desert.
+  vec3 horizon = vec3(1.00, 0.62, 0.30);
+  vec3 mid = vec3(0.25, 0.65, 0.69);
+  vec3 zenith = vec3(0.23, 0.35, 0.63);
+  vec3 col = mix(horizon, mid, smoothstep(0.36, 0.58, h));
+  col = mix(col, zenith, smoothstep(0.56, 0.88, h));
+  // Low sun disc with a wide halo, sitting in the orange band.
+  vec2 sun = vec2(0.74, 0.45);
+  float d = distance(vUv * vec2(2.67, 1.0), sun * vec2(2.67, 1.0));
+  col += vec3(1.0, 0.72, 0.38) * exp(-d * d * 7.0) * 0.55;
+  col += vec3(1.0, 0.88, 0.62) * smoothstep(0.085, 0.062, d) * 0.95;
+  // Streak clouds catching the sunset, darker against the glow.
+  float streak = sin(vUv.y * 46.0 + sin(vUv.x * 9.0) * 1.6) * 0.5 + 0.5;
+  float cloudBand = smoothstep(0.40, 0.52, h) * (1.0 - smoothstep(0.66, 0.86, h));
+  col = mix(col, vec3(0.32, 0.22, 0.38), streak * cloudBand * 0.28);
+  col += vec3(1.0, 0.55, 0.30) * (1.0 - streak) * cloudBand * 0.16;
+  // Early stars in the indigo.
+  vec2 grid = floor(vUv * vec2(460.0, 180.0));
+  float star = fract(sin(dot(grid, vec2(127.1, 311.7))) * 43758.5453);
+  float starOn = step(0.996, star) * smoothstep(0.70, 0.94, h);
+  col += vec3(0.9, 0.95, 1.0) * starOn * 0.55;
   fragColor = vec4(col, 1.0);
 }`;
 
@@ -208,22 +224,24 @@ void main() {
     }
   }
 
-  // The riverbed: a warm orange band with a bright dashed centre line.
-  // Stretches behind the glow frontier burn brighter than those ahead.
-  float road = 1.0 - smoothstep(6.0, 12.0, vRoute.x);
+  // The riverbed: a molten orange band with light flowing along it toward
+  // the next urn. Stretches behind the glow frontier burn brightest; the
+  // road ahead still glows enough to read as the way on.
+  float road = 1.0 - smoothstep(7.0, 13.5, vRoute.x);
   float awake = step(vRoute.y, uGlowT);
-  vec3 roadCol = mix(vec3(0.98, 0.55, 0.16), vec3(1.0, 0.62, 0.10), awake);
-  col = mix(col, roadCol * (0.72 + 0.38 * diff), road * 0.92);
-  float dash = step(0.45, fract(vRoute.y * 900.0));
-  float centre = (1.0 - smoothstep(1.6, 3.4, vRoute.x)) * dash;
-  col += vec3(1.0, 0.78, 0.25) * centre * (0.35 + 0.85 * awake);
-  float edge = smoothstep(10.0, 12.5, vRoute.x) * (1.0 - smoothstep(12.5, 15.5, vRoute.x));
-  col += vec3(0.25, 0.85, 0.80) * edge * 0.35;
+  float flow = 0.72 + 0.28 * sin(vRoute.y * 1400.0 - uTime * 7.0);
+  vec3 roadCol = mix(vec3(0.96, 0.48, 0.10), vec3(1.05, 0.58, 0.08), awake);
+  col = mix(col, roadCol * (0.78 + 0.34 * diff) * flow, road * 0.95);
+  float dash = step(0.42, fract(vRoute.y * 430.0 - uTime * 0.3));
+  float centre = (1.0 - smoothstep(1.8, 3.8, vRoute.x)) * dash;
+  col += vec3(1.0, 0.82, 0.30) * centre * (0.32 + 0.65 * awake);
+  float edge = smoothstep(11.0, 13.5, vRoute.x) * (1.0 - smoothstep(13.5, 17.0, vRoute.x));
+  col += vec3(0.20, 0.90, 0.85) * edge * (0.35 + 0.45 * awake);
 
-  // Gentle aerial perspective toward the rim.
+  // Warm dusk haze toward the rim, matching the sky's orange band.
   float dist = distance(uCamPos, vWorld);
-  float fog = smoothstep(700.0, 2400.0, dist);
-  col = mix(col, vec3(0.84, 0.90, 0.94), fog * 0.55);
+  float fog = smoothstep(650.0, 2300.0, dist);
+  col = mix(col, vec3(0.92, 0.66, 0.48), fog * 0.5);
   fragColor = vec4(col, 1.0);
 }`;
 
@@ -254,20 +272,21 @@ uniform vec3 uCamPos;
 uniform float uEmissive;
 uniform float uAlpha;
 uniform float uFresnel;
+uniform vec3 uTint;
 void main() {
   vec3 n = normalize(vNormal);
   vec3 sunDir = normalize(vec3(0.55, 0.85, 0.35));
   float diff = clamp(dot(n, sunDir), 0.0, 1.0);
-  vec3 col = vColor * (0.50 + 0.66 * diff);
-  col += vColor * uEmissive;
+  vec3 col = vColor * uTint * (0.50 + 0.66 * diff);
+  col += vColor * uTint * uEmissive;
   if (uFresnel > 0.001) {
     vec3 viewDir = normalize(uCamPos - vWorld);
     float rim = pow(1.0 - abs(dot(n, viewDir)), 2.4);
     col += vec3(0.45, 0.95, 1.0) * rim * uFresnel;
   }
   float dist = distance(uCamPos, vWorld);
-  float fog = smoothstep(700.0, 2400.0, dist);
-  col = mix(col, vec3(0.84, 0.90, 0.94), fog * 0.55);
+  float fog = smoothstep(650.0, 2300.0, dist);
+  col = mix(col, vec3(0.92, 0.66, 0.48), fog * 0.5);
   fragColor = vec4(col, uAlpha);
 }`;
 
@@ -306,14 +325,14 @@ void main() {
   float diff = clamp(dot(n, sunDir), 0.0, 1.0);
   vec3 viewDir = normalize(uCamPos - vWorld);
   float rim = pow(1.0 - abs(dot(n, viewDir)), 2.0);
-  vec3 col = vColor * (0.42 + 0.75 * diff);
-  col += vec3(0.55, 0.95, 1.0) * rim * 0.85;
+  vec3 col = vColor * (0.48 + 0.72 * diff);
+  col += vec3(0.55, 0.95, 1.0) * rim * 0.8;
   float pulse = 0.85 + 0.15 * sin(uTime * 2.2 + vWorld.x * 0.05);
-  col += vColor * vGlow * pulse * 0.9;
+  col += vColor * (0.10 + vGlow * pulse * 0.75);
   float dist = distance(uCamPos, vWorld);
-  float fog = smoothstep(700.0, 2400.0, dist);
-  col = mix(col, vec3(0.84, 0.90, 0.94), fog * 0.55);
-  fragColor = vec4(col, 0.96);
+  float fog = smoothstep(650.0, 2300.0, dist);
+  col = mix(col, vec3(0.92, 0.66, 0.48), fog * 0.5);
+  fragColor = vec4(col, 0.97);
 }`;
 
 const GLOW_VERT = `#version 300 es
@@ -552,9 +571,9 @@ function buildCart(seedColor) {
   // Triangular glass sail in three sunset bands, built as stacked prisms
   // clipped by hand: each band is a thin quad leaning with the mast.
   const sailBands = [
-    { y0: 2.0, y1: 4.1, color: [0.85, 0.22, 0.12] },
-    { y0: 4.1, y1: 6.0, color: [0.94, 0.45, 0.10] },
-    { y0: 6.0, y1: 7.85, color: [0.10, 0.55, 0.50] },
+    { y0: 2.0, y1: 4.1, color: [0.92, 0.16, 0.14] },
+    { y0: 4.1, y1: 6.0, color: [1.00, 0.52, 0.06] },
+    { y0: 6.0, y1: 7.85, color: [0.04, 0.68, 0.62] },
   ];
   // Triangle corners: mast foot, mast head, clew at the stern. Each band is
   // a horizontal slice; the leech runs straight from clew to mast head.
@@ -589,6 +608,24 @@ function buildCart(seedColor) {
   // Tiller arm reaching to the boom.
   b.box(0.55, 2.9, 1.15, 0.14, 0.14, 1.3, timberDark);
 
+  // Pennant string from mast head to the stern post: five glaze-colour
+  // flags, the cart's signature at a glance.
+  const flagColors = [
+    [0.05, 0.72, 0.62], [0.88, 0.16, 0.28], [0.96, 0.62, 0.08],
+    [0.48, 0.24, 0.92], [0.58, 0.77, 0.99],
+  ];
+  b.cylinder(0, 2.2, -2.75, 0.09, 2.6, timberDark, 6);
+  for (let i = 0; i < 5; i++) {
+    const t = (i + 0.5) / 5;
+    const fy = 7.9 + (3.45 - 7.9) * t - Math.sin(t * Math.PI) * 0.55;
+    const fz = 0.55 + (-2.75 - 0.55) * t;
+    b.tri([0, fy, fz], [0, fy - 0.62, fz - 0.18], [0, fy - 0.1, fz - 0.78], flagColors[i]);
+    b.tri([0, fy, fz], [0, fy - 0.1, fz - 0.78], [0, fy - 0.62, fz - 0.18], flagColors[i]);
+  }
+  // Glowing lanterns on the sled tips, lit like the riverbed.
+  b.gem(-1.05, 1.45, 3.45, 0.22, 0.5, [1.0, 0.72, 0.18]);
+  b.gem(1.05, 1.45, 3.45, 0.22, 0.5, [1.0, 0.72, 0.18]);
+
   return b;
 }
 
@@ -615,9 +652,9 @@ function buildGateSlab() {
 // Shrubs and stones merged into one static mesh.
 function buildPropMesh() {
   const b = new MeshBuilder();
-  const shrub = [0.45, 0.40, 0.22];
-  const shrubTip = [0.72, 0.60, 0.28];
-  const stone = [0.62, 0.48, 0.38];
+  const shrub = [0.58, 0.52, 0.30];
+  const shrubTip = [0.85, 0.70, 0.34];
+  const stone = [0.70, 0.55, 0.44];
   for (const p of buildProps()) {
     if (p.kind === 'shrub') {
       b.cone(p.x, p.y - 0.2, p.z, p.scale * 0.85, p.scale * 1.7, shrub, 7);
@@ -694,11 +731,13 @@ function buildTerrain(gl) {
     }
   }
 
-  const sandLight = [0.95, 0.78, 0.52];
-  const sandMid = [0.90, 0.64, 0.38];
-  const sandShadow = [0.76, 0.50, 0.30];
-  const rock = [0.68, 0.36, 0.24];
-  const rockDark = [0.52, 0.27, 0.19];
+  const sandLight = [0.98, 0.76, 0.44];
+  const sandMid = [0.92, 0.58, 0.28];
+  const sandShadow = [0.72, 0.42, 0.24];
+  const rock = [0.72, 0.32, 0.20];
+  const rockDark = [0.46, 0.22, 0.18];
+  const strataCream = [0.96, 0.82, 0.60];
+  const strataTeal = [0.16, 0.58, 0.56];
 
   for (let j = 0; j < vertsPerSide; j++) {
     for (let i = 0; i < vertsPerSide; i++) {
@@ -730,10 +769,19 @@ function buildTerrain(gl) {
       ];
       const low = clamp((6 - h) / 30, 0, 1);
       col = col.map((c, k) => lerp(c, sandShadow[k], low * 0.45));
-      const rockK = clamp((slope - 0.22) / 0.55, 0, 1);
-      col = col.map((c, k) => lerp(c, rock[k], rockK * 0.85));
-      const highK = clamp((h - 70) / 90, 0, 1);
-      col = col.map((c, k) => lerp(c, rockDark[k], highK * 0.5));
+      const rockK = clamp((slope - 0.18) / 0.5, 0, 1);
+      col = col.map((c, k) => lerp(c, rock[k], rockK * 0.9));
+      // Canyon strata: alternating cream and red bands by height on the
+      // steep faces, with a glassy teal seam every few bands — the
+      // "glazed cliff" read that sells the canyon.
+      if (rockK > 0.25) {
+        const band = Math.floor((h + 200) / 20) % 4;
+        const bandCol = band === 0 ? strataCream : band === 2 ? strataTeal : rock;
+        const bandK = rockK * (band === 2 ? 0.26 : 0.38);
+        col = col.map((c, k) => lerp(c, bandCol[k], bandK));
+      }
+      const highK = clamp((h - 85) / 90, 0, 1);
+      col = col.map((c, k) => lerp(c, rockDark[k], highK * 0.45));
       colors[idx * 3] = col[0];
       colors[idx * 3 + 1] = col[1];
       colors[idx * 3 + 2] = col[2];
@@ -831,6 +879,12 @@ export class Renderer {
     const shadowBuilder = new MeshBuilder();
     shadowBuilder.disc(0, 0, 0, 1, [0.16, 0.10, 0.05], 24);
     this.shadow = shadowBuilder.build(gl);
+
+    // One small gem reused for every sparkle mote (ambient drift around the
+    // objective, collect/deliver bursts, speed dust behind the sleds).
+    const moteBuilder = new MeshBuilder();
+    moteBuilder.gem(0, 0, 0, 0.5, 1.0, [1, 1, 1]);
+    this.mote = moteBuilder.build(gl);
 
     this.cartMeshes = new Map();
     this.crystals = buildCrystals();
@@ -946,6 +1000,7 @@ export class Renderer {
     gl.uniform1f(uniforms.uEmissive, options.emissive || 0);
     gl.uniform1f(uniforms.uAlpha, options.alpha === undefined ? 1 : options.alpha);
     gl.uniform1f(uniforms.uFresnel, options.fresnel || 0);
+    gl.uniform3fv(uniforms.uTint, options.tint || [1, 1, 1]);
     gl.bindVertexArray(mesh.vao);
     gl.drawArrays(gl.TRIANGLES, 0, mesh.count);
     gl.bindVertexArray(null);
@@ -1001,15 +1056,15 @@ export class Renderer {
     const gateY = heightAt(GATE.x, GATE.z);
     this.drawMesh(
       this.gate,
-      mat4Compose(GATE.x, gateY - 0.5, GATE.z, GATE.heading, 1),
+      mat4Compose(GATE.x, gateY - 0.5, GATE.z, GATE.heading, 1.4),
       viewProj, cam.eye,
     );
     if (state.gateSink < 0.98) {
       gl.depthMask(false);
       this.drawMesh(
         this.gateSlab,
-        mat4Compose(GATE.x, gateY - 0.5 - state.gateSink * 13, GATE.z, GATE.heading, 1),
-        viewProj, cam.eye, { alpha: 0.30, emissive: 0.18, fresnel: 0.9 },
+        mat4Compose(GATE.x, gateY - 0.5 - state.gateSink * 18, GATE.z, GATE.heading, 1.4),
+        viewProj, cam.eye, { alpha: 0.34, emissive: 0.25, fresnel: 1.1 },
       );
       gl.depthMask(true);
     }
@@ -1032,44 +1087,101 @@ export class Renderer {
     gl.depthMask(false);
     this.drawMesh(
       this.shadow,
-      mat4Compose(cart.x, heightAt(cart.x, cart.z) + 0.18, cart.z, cart.heading, 4.6),
+      mat4Compose(cart.x, heightAt(cart.x, cart.z) + 0.18, cart.z, cart.heading, 6.2),
       viewProj, cam.eye, { alpha: 0.34 },
     );
     gl.depthMask(true);
     const seedColor = state.carrying ? URNS[state.urnIndex].color : null;
     this.drawMesh(
       this.cartMesh(seedColor),
-      mat4Compose(cart.x, cart.y, cart.z, cart.heading, 1.45, cart.pitch, cart.roll),
-      viewProj, cam.eye,
+      mat4Compose(cart.x, cart.y, cart.z, cart.heading, 1.95, cart.pitch, cart.roll),
+      viewProj, cam.eye, { emissive: 0.24 },
     );
 
-    // Additive light pillars and marker rings.
+    // Additive light pillars and marker rings. The current objective always
+    // carries a fat pillar, so the goal reads from anywhere in the canyon.
     gl.depthMask(false);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
     URNS.forEach((u, i) => {
       const fill = state.urnFill[i];
-      if (fill <= 0.02) return;
+      const isTarget = state.phase === 'deliver' && state.urnIndex === i;
+      if (fill <= 0.02 && !isTarget) return;
       const baseY = heightAt(u.x, u.z);
-      const height = 110 + fill * 140;
-      this.drawPillar(u.x, baseY, u.z, 4 + fill * 5, height, u.color, 0.10 + fill * 0.13, viewProj);
+      const height = 130 + fill * 190;
+      const radius = 6 + fill * 7.5 + (isTarget ? 3.5 : 0);
+      const alpha = 0.13 + fill * 0.22 + (isTarget ? 0.14 : 0);
+      this.drawPillar(u.x, baseY, u.z, radius, height, u.color, alpha, viewProj);
+      this.drawPillar(u.x, baseY, u.z, radius * 0.38, height, [1, 1, 1], alpha * 0.45, viewProj);
     });
     CLUSTERS.forEach((c, i) => {
       if (state.collected[i]) return;
       const active = state.phase === 'collect' && state.urnIndex === i;
       const baseY = heightAt(c.x, c.z);
-      this.drawPillar(c.x, baseY, c.z, 2.1, active ? 85 : 50, c.color, active ? 0.22 : 0.11, viewProj);
+      this.drawPillar(c.x, baseY, c.z, active ? 3.6 : 2.2, active ? 120 : 60, c.color, active ? 0.30 : 0.12, viewProj);
       if (active) {
+        this.drawPillar(c.x, baseY, c.z, 1.6, 120, [1, 1, 1], 0.20, viewProj);
         const pulse = 1 + Math.sin(state.time * 2.4) * 0.08;
-        this.drawRing(c.x, baseY + 0.6, c.z, 30 * pulse, c.color, 0.75, viewProj);
-        this.drawRing(c.x, baseY + 0.7, c.z, 21 * pulse, c.color, 0.55, viewProj);
+        this.drawRing(c.x, baseY + 0.6, c.z, 32 * pulse, c.color, 0.55, viewProj);
+        this.drawRing(c.x, baseY + 0.7, c.z, 22 * pulse, c.color, 0.42, viewProj);
       }
     });
     if (state.phase === 'deliver') {
       const u = URNS[state.urnIndex];
       const baseY = heightAt(u.x, u.z);
       const pulse = 1 + Math.sin(state.time * 2.4) * 0.06;
-      this.drawRing(u.x, baseY + 0.8, u.z, 46 * pulse, u.color, 0.8, viewProj);
-      this.drawRing(u.x, baseY + 0.9, u.z, 34 * pulse, u.color, 0.6, viewProj);
+      this.drawRing(u.x, baseY + 0.8, u.z, 50 * pulse, u.color, 0.9, viewProj);
+      this.drawRing(u.x, baseY + 0.9, u.z, 37 * pulse, u.color, 0.7, viewProj);
+    }
+
+    // Sparkle motes: a slow orbit around the objective, a burst when a seed
+    // is collected or delivered, and dust kicked up behind the sleds.
+    const objective = state.phase === 'collect'
+      ? CLUSTERS[state.urnIndex]
+      : URNS[state.urnIndex];
+    if (!state.settled && objective) {
+      const oy = heightAt(objective.x, objective.z);
+      const tint = state.phase === 'collect'
+        ? CLUSTERS[state.urnIndex].color
+        : URNS[state.urnIndex].color;
+      for (let i = 0; i < 34; i++) {
+        const seedA = i * 2.39996;
+        const orbitR = 9 + (i % 7) * 3.4;
+        const ang = seedA + state.time * (0.35 + (i % 5) * 0.07);
+        const rise = ((state.time * 2.6 + i * 1.37) % 17);
+        const mx = objective.x + Math.cos(ang) * orbitR;
+        const mz = objective.z + Math.sin(ang) * orbitR;
+        const scale = 0.55 + (i % 4) * 0.3;
+        this.drawMote(mx, oy + 1.5 + rise, mz, scale, tint, 0.75, viewProj, cam.eye);
+      }
+    }
+    if (state.burst) {
+      const age = state.time - state.burst.t0;
+      if (age >= 0 && age < 2.6) {
+        const b = state.burst;
+        const by = heightAt(b.x, b.z);
+        const fade = 1 - age / 2.6;
+        this.drawRing(b.x, by + 1 + age * 3, b.z, 8 + age * 30, b.color, 0.9 * fade, viewProj);
+        this.drawRing(b.x, by + 1.4 + age * 3, b.z, 5 + age * 20, [1, 1, 1], 0.7 * fade, viewProj);
+        for (let i = 0; i < 42; i++) {
+          const ang = i * 2.39996;
+          const speed = 7 + (i % 9) * 2.1;
+          const mx = b.x + Math.cos(ang) * speed * age;
+          const mz = b.z + Math.sin(ang) * speed * age;
+          const my = by + 2 + age * (9 + (i % 6) * 2.4) - age * age * 4.5;
+          this.drawMote(mx, my, mz, 0.8 + (i % 3) * 0.35, b.color, fade, viewProj, cam.eye);
+        }
+      }
+    }
+    if (Math.abs(cart.speed) > 5) {
+      const dust = clamp((Math.abs(cart.speed) - 5) / 17, 0, 1);
+      for (let i = 0; i < 22; i++) {
+        const back = 4 + ((state.time * 9 + i * 1.93) % 15);
+        const spread = Math.sin(i * 12.9898) * back * 0.22;
+        const mx = cart.x - Math.sin(cart.heading) * back + Math.cos(cart.heading) * spread;
+        const mz = cart.z - Math.cos(cart.heading) * back - Math.sin(cart.heading) * spread;
+        const my = heightAt(mx, mz) + 0.7 + back * 0.16;
+        this.drawMote(mx, my, mz, 0.45 + back * 0.05, [0.98, 0.72, 0.38], 0.22 * dust, viewProj, cam.eye);
+      }
     }
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     gl.depthMask(true);
@@ -1105,5 +1217,13 @@ export class Renderer {
     gl.bindVertexArray(this.ring.vao);
     gl.drawArrays(gl.TRIANGLES, 0, this.ring.count);
     gl.bindVertexArray(null);
+  }
+
+  drawMote(x, y, z, scale, color, alpha, viewProj, camPos) {
+    this.drawMesh(
+      this.mote,
+      mat4Compose(x, y, z, x * 0.37 + z * 0.21, scale),
+      viewProj, camPos, { alpha, emissive: 0.9, tint: color },
+    );
   }
 }

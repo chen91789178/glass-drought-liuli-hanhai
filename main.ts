@@ -13,10 +13,10 @@ const root = fileURLToPath(new URL('.', import.meta.url));
 const outDir = process.env.MAKEFUN_OUTPUT_DIR || join(root, 'out');
 
 const SCREENSHOTS = [
-  { file: '1-cover.jpg', title: '封面 · 青瓮半醒', shows: '帆驮车前景、发光河床、半青半白的青瓮与玻璃门' },
-  { file: '2-crossing.jpg', title: '穿越 · 赤峡在望', shows: '低机位驾车穿越峡谷、两侧玻璃晶簇、远方赤峡' },
-  { file: '3-picking.jpg', title: '采种 · 紫晶埠', shows: '帆驮车停靠紫色巨晶旁、采集光环、比例参照' },
-  { file: '4-awakened.jpg', title: '苏醒 · 五瓮光河', shows: '高空俯瞰五瓮复色、光柱与相连的河床网络' },
+  { file: '1-cover.jpg', title: '封面 · 青瓮半醒', shows: '黄昏峡谷中帆驮车前景主体、熔光河床、半青的青瓮光柱与玻璃门' },
+  { file: '2-crossing.jpg', title: '穿越 · 赤峡在望', shows: '低机位紧跟帆驮车穿越阶梯崖壁峡谷、扬尘与晶簇、远方赤峡' },
+  { file: '3-picking.jpg', title: '采种 · 紫晶埠', shows: '帆驮车停靠紫色巨晶旁、采集爆发光环与光尘、巨晶光柱' },
+  { file: '4-awakened.jpg', title: '苏醒 · 五瓮光河', shows: '黄昏俯瞰五瓮复色、五道光柱与相连的熔光河床网络' },
 ];
 
 const SOURCE_FILES = [

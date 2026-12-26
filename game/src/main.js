@@ -48,6 +48,7 @@ const state = {
   camHeight: 15,
   shotMode: Boolean(SHOT),
   titlePlate: true,
+  burst: null,
 };
 
 const keys = new Set();
@@ -104,6 +105,7 @@ function interact() {
       state.carrying = true;
       state.phase = 'deliver';
       state.glowTarget = URN_ROUTE_T[state.urnIndex];
+      state.burst = { x: c.x, z: c.z, t0: state.time, color: CLUSTERS[state.urnIndex].color };
       audio.collect();
       showMessage('雨種已上車 · 送往' + URNS[state.urnIndex].name);
     }
@@ -119,6 +121,7 @@ function deliver() {
   const i = state.urnIndex;
   state.urnTarget[i] = 1;
   state.carrying = false;
+  state.burst = { x: URNS[i].x, z: URNS[i].z, t0: state.time, color: URNS[i].color };
   audio.deliver(i);
   if (i === 0 && !state.gateOpening) {
     state.gateOpening = true;
@@ -242,7 +245,7 @@ function updateCamera(dt) {
   while (delta > Math.PI) delta -= Math.PI * 2;
   while (delta < -Math.PI) delta += Math.PI * 2;
   state.camYaw += delta * (1 - Math.exp(-dt * 1.6));
-  const dist = 30 + Math.abs(cart.speed) * 0.55;
+  const dist = 25 + Math.abs(cart.speed) * 0.55;
   const eyeX = cart.x + Math.sin(state.camYaw) * dist;
   const eyeZ = cart.z + Math.cos(state.camYaw) * dist;
   const eyeY = Math.max(heightAt(eyeX, eyeZ) + 9, cart.y + 13 + Math.abs(cart.speed) * 0.22);
@@ -256,7 +259,9 @@ function updateCamera(dt) {
     cart.y + 4.5,
     cart.z + Math.cos(cart.heading) * 14,
   ];
-  state.camera.fov = 1.02;
+  // FOV stretches with speed so a full-sail run feels fast.
+  const targetFov = 1.02 + clamp(Math.abs(cart.speed) / 22, 0, 1) * 0.16;
+  state.camera.fov = lerp(state.camera.fov, targetFov, 1 - Math.exp(-dt * 3));
 }
 
 // ---------------------------------------------------------------------------
@@ -422,23 +427,56 @@ function drawHud() {
 
   // Task card, top right, with the urn colour as its spine.
   const task = taskText();
-  const cardW = 330 * unit;
-  const cardH = 86 * unit;
+  const cardW = 356 * unit;
+  const cardH = 96 * unit;
   const cardX = w - cardW - 22 * unit;
   const cardY = 22 * unit;
-  ctx.fillStyle = 'rgba(13, 22, 32, 0.86)';
+  ctx.fillStyle = 'rgba(13, 22, 32, 0.88)';
   roundRect(ctx, cardX, cardY, cardW, cardH, 14 * unit);
   ctx.fill();
   ctx.fillStyle = state.settled ? '#fbbf24' : URNS[state.urnIndex].css;
-  roundRect(ctx, cardX, cardY, 10 * unit, cardH, 5 * unit);
+  roundRect(ctx, cardX, cardY, 12 * unit, cardH, 6 * unit);
   ctx.fill();
   ctx.fillStyle = '#ffffff';
-  ctx.font = '700 ' + Math.round(34 * unit) + 'px "Noto Sans TC", "PingFang TC", sans-serif';
+  ctx.font = '700 ' + Math.round(39 * unit) + 'px "Noto Sans TC", "PingFang TC", sans-serif';
   ctx.textBaseline = 'top';
-  ctx.fillText(task.title, cardX + 30 * unit, cardY + 12 * unit);
-  ctx.font = '400 ' + Math.round(22 * unit) + 'px "Noto Sans TC", "PingFang TC", sans-serif';
-  ctx.fillStyle = 'rgba(255,255,255,0.82)';
-  ctx.fillText(task.sub, cardX + 30 * unit, cardY + 52 * unit);
+  ctx.fillText(task.title, cardX + 32 * unit, cardY + 12 * unit);
+  ctx.font = '500 ' + Math.round(24 * unit) + 'px "Noto Sans TC", "PingFang TC", sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,0.88)';
+  ctx.fillText(task.sub, cardX + 32 * unit, cardY + 59 * unit);
+
+  // Objective compass: an arrow at top centre that always points toward
+  // the current cluster or urn, so the goal is never lost in the canyon.
+  if (!state.settled) {
+    const objective = state.phase === 'collect'
+      ? CLUSTERS[state.urnIndex]
+      : URNS[state.urnIndex];
+    const bearing = Math.atan2(objective.x - state.cart.x, objective.z - state.cart.z);
+    let rel = bearing - state.cart.heading;
+    while (rel > Math.PI) rel -= Math.PI * 2;
+    while (rel < -Math.PI) rel += Math.PI * 2;
+    const ax = w / 2;
+    const ay = 46 * unit;
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(ax, ay, 27 * unit, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(13, 22, 32, 0.78)';
+    ctx.fill();
+    ctx.lineWidth = 2.5 * unit;
+    ctx.strokeStyle = URNS[state.urnIndex].css;
+    ctx.stroke();
+    ctx.translate(ax, ay);
+    ctx.rotate(rel);
+    ctx.fillStyle = URNS[state.urnIndex].css;
+    ctx.beginPath();
+    ctx.moveTo(0, -17 * unit);
+    ctx.lineTo(10 * unit, 11 * unit);
+    ctx.lineTo(0, 5 * unit);
+    ctx.lineTo(-10 * unit, 11 * unit);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
 
   // Tutorial card until the cart first moves.
   if (!state.started && !state.shotMode) {
@@ -460,19 +498,23 @@ function drawHud() {
 
   // Title plate, bottom left, clear of the cart in the cover shot.
   if (state.titlePlate) {
-    const tw = 330 * unit;
-    const th = 104 * unit;
+    const tw = 372 * unit;
+    const th = 118 * unit;
     const tx = 22 * unit;
     const ty = h - th - 22 * unit;
-    ctx.fillStyle = 'rgba(90, 70, 55, 0.55)';
-    roundRect(ctx, tx, ty, tw, th, 14 * unit);
+    ctx.fillStyle = 'rgba(16, 20, 34, 0.72)';
+    roundRect(ctx, tx, ty, tw, th, 16 * unit);
     ctx.fill();
+    ctx.lineWidth = 2.5 * unit;
+    ctx.strokeStyle = 'rgba(251, 191, 36, 0.9)';
+    roundRect(ctx, tx, ty, tw, th, 16 * unit);
+    ctx.stroke();
     ctx.fillStyle = '#ffffff';
-    ctx.font = '700 ' + Math.round(40 * unit) + 'px "Noto Serif TC", "Songti TC", serif';
-    ctx.fillText('《琉璃旱海》', tx + 24 * unit, ty + 14 * unit);
-    ctx.font = '400 ' + Math.round(22 * unit) + 'px "Noto Sans TC", "PingFang TC", sans-serif';
-    ctx.fillStyle = 'rgba(255,255,255,0.9)';
-    ctx.fillText('駕帆馱車，送雨種，喚醒五瓮', tx + 26 * unit, ty + 64 * unit);
+    ctx.font = '700 ' + Math.round(47 * unit) + 'px "Noto Serif TC", "Songti TC", serif';
+    ctx.fillText('《琉璃旱海》', tx + 26 * unit, ty + 15 * unit);
+    ctx.font = '500 ' + Math.round(24 * unit) + 'px "Noto Sans TC", "PingFang TC", sans-serif';
+    ctx.fillStyle = 'rgba(255,235,200,0.95)';
+    ctx.fillText('駕帆馱車，送雨種，喚醒五瓮', tx + 28 * unit, ty + 74 * unit);
   }
 
   // Centre message toast.
@@ -557,10 +599,19 @@ function setupShot(n) {
     state.urnTarget = [0.3, 0, 0, 0, 0];
     state.glowT = URN_ROUTE_T[0] * 0.92;
     state.glowTarget = state.glowT;
-    placeCart(-738, 572, Math.atan2(-560 + 738, 460 - 572));
-    state.camera.eye = [-782, heightAt(-782, 606) + 19, 606];
-    state.camera.target = [-440, heightAt(-560, 460) + 2, 420];
-    state.camera.fov = 0.98;
+    placeCart(-692, 540, Math.atan2(-560 + 692, 460 - 540));
+    // Broadside off the starboard beam so the triangular sail reads at full
+    // width, cart in the left foreground, riverbed running past it to 青瓮.
+    const h1 = state.cart.heading;
+    const eye1x = -692 - Math.sin(h1) * 9 + Math.cos(h1) * 31;
+    const eye1z = 540 - Math.cos(h1) * 9 - Math.sin(h1) * 31;
+    state.camera.eye = [eye1x, heightAt(eye1x, eye1z) + 10.5, eye1z];
+    state.camera.target = [
+      -692 + Math.sin(h1) * 44,
+      heightAt(-692, 540) + 6,
+      540 + Math.cos(h1) * 44,
+    ];
+    state.camera.fov = 1.04;
   } else if (n === 2) {
     // Crossing: low behind the cart on the riverbed toward 赤峡, glass
     // crystals flanking the road, 青瓮 already awake behind.
@@ -575,14 +626,15 @@ function setupShot(n) {
     state.glowT = URN_ROUTE_T[1] * 0.9;
     state.glowTarget = state.glowT;
     placeCart(408, 508, Math.atan2(620 - 408, 320 - 508));
-    const back = 26;
-    const sideX = Math.cos(state.cart.heading) * 17;
-    const sideZ = -Math.sin(state.cart.heading) * 17;
+    state.cart.speed = 16;
+    const back = 23;
+    const sideX = Math.cos(state.cart.heading) * 13;
+    const sideZ = -Math.sin(state.cart.heading) * 13;
     const eyeX = 408 - Math.sin(state.cart.heading) * back + sideX;
     const eyeZ = 508 - Math.cos(state.cart.heading) * back + sideZ;
-    state.camera.eye = [eyeX, heightAt(eyeX, eyeZ) + 10, eyeZ];
-    state.camera.target = [545, heightAt(545, 395) + 8, 395];
-    state.camera.fov = 1.0;
+    state.camera.eye = [eyeX, heightAt(eyeX, eyeZ) + 9, eyeZ];
+    state.camera.target = [560, heightAt(560, 380) + 9, 380];
+    state.camera.fov = 1.06;
   } else if (n === 3) {
     // Picking: cart beside the violet hero crystal, rings on the sand,
     // 青 and 赤 already glazed on the minimap.
@@ -597,10 +649,13 @@ function setupShot(n) {
     state.glowT = CLUSTER_ROUTE_T[3];
     state.glowTarget = state.glowT;
     const c = CLUSTERS[3];
-    placeCart(c.x - 18, c.z + 22, Math.atan2(18, -22));
-    state.camera.eye = [c.x - 36, heightAt(c.x - 36, c.z + 50) + 26, c.z + 50];
-    state.camera.target = [c.x + 8, heightAt(c.x, c.z) + 5, c.z - 10];
-    state.camera.fov = 0.95;
+    placeCart(c.x - 16, c.z + 20, Math.atan2(16, -20));
+    // Frozen mid-burst: the collect moment, rings and motes in the air.
+    // Shot mode pins state.time at 2.0, so the burst age is always 0.55s.
+    state.burst = { x: c.x, z: c.z, t0: 1.45, color: c.color };
+    state.camera.eye = [c.x - 34, heightAt(c.x - 34, c.z + 47) + 21, c.z + 47];
+    state.camera.target = [c.x + 6, heightAt(c.x, c.z) + 7, c.z - 8];
+    state.camera.fov = 1.0;
   } else if (n === 4) {
     // Awakened: high panorama over the joined river network, all five urns
     // glazed and pillared, warm north wall behind.
@@ -617,9 +672,9 @@ function setupShot(n) {
     state.glowT = 1;
     state.glowTarget = 1;
     placeCart(-560, 460, 0.6);
-    state.camera.eye = [260, 520, 1020];
-    state.camera.target = [-160, -10, -80];
-    state.camera.fov = 0.92;
+    state.camera.eye = [150, 385, 905];
+    state.camera.target = [-150, -6, -70];
+    state.camera.fov = 0.96;
   }
 }
 
@@ -673,7 +728,9 @@ let lastTime = performance.now();
 function frame(now) {
   const dt = Math.min(0.05, (now - lastTime) / 1000);
   lastTime = now;
-  state.time += dt;
+  // Storyboard plates are pinned to one instant so every capture of a shot
+  // is identical: same motes, same burst age, same river flow phase.
+  state.time = state.shotMode ? 2.0 : state.time + dt;
   if (!state.shotMode) {
     updateCart(dt);
     updateCamera(dt);
